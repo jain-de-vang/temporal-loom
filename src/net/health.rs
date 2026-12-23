@@ -1,4 +1,4 @@
-use crate::net::binding::build_bound_client;
+use crate::net::binding::build_adapter_client;
 use crate::net::discovery::NetworkAdapter;
 use crate::net::win_bind::connect_tcp_pinned;
 use reqwest::header::ACCEPT_ENCODING;
@@ -147,12 +147,7 @@ pub async fn check_connectivity_all(
 }
 
 async fn check_single(adapter: NetworkAdapter, connect_timeout: Duration) -> ConnectivityResult {
-    let client = match build_bound_client(
-        Some(adapter.ipv4),
-        connect_timeout,
-        Duration::from_secs(8),
-        1,
-    ) {
+    let bound = match build_adapter_client(&adapter, connect_timeout, Duration::from_secs(8), 1) {
         Ok(c) => c,
         Err(e) => {
             return ConnectivityResult {
@@ -165,6 +160,7 @@ async fn check_single(adapter: NetworkAdapter, connect_timeout: Duration) -> Con
             };
         }
     };
+    let client = &bound.client;
 
     let started = Instant::now();
     match client
@@ -188,7 +184,7 @@ async fn check_single(adapter: NetworkAdapter, connect_timeout: Duration) -> Con
         }
         Ok(resp) => {
             let code = resp.status();
-            let online = check_fallback(&client).await;
+            let online = check_fallback(client).await;
             ConnectivityResult {
                 adapter,
                 online,
@@ -203,7 +199,7 @@ async fn check_single(adapter: NetworkAdapter, connect_timeout: Duration) -> Con
             }
         }
         Err(err) => {
-            let online = check_fallback(&client).await;
+            let online = check_fallback(client).await;
             ConnectivityResult {
                 adapter,
                 online,

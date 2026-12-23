@@ -201,6 +201,13 @@ pub async fn run_download_with_adapters(
         cfg.stall_timeout,
         cfg.workers_per_adapter,
     )?;
+    if !cfg.quiet {
+        let strat_list: Vec<String> = clients
+            .iter()
+            .map(|c| format!("{}={}", c.adapter.short_label(), c.strategy.as_str()))
+            .collect();
+        println!("Socket binding: {}", strat_list.join(", "));
+    }
 
     let mut remote = match pre_probed {
         Some(info) => info,
@@ -399,7 +406,7 @@ pub async fn run_download_with_adapters(
         if !quiet {
             println!(
                 "\rProgress: 100.00% ({:.2}/{:.2} MiB) | SimUtil: {:5.1}%                ",
-                prog_speed.total_bytes().min(total_size) as f64 / 1_048_576.0,
+                (prog_speed.total_bytes() + resumed_bytes).min(total_size) as f64 / 1_048_576.0,
                 total_size as f64 / 1_048_576.0,
                 prog_speed.simultaneous_utilization_pct()
             );

@@ -1,6 +1,6 @@
 [package]
 name = "temporal-loom"
-version = "1.0.0-alpha.2"
+version = "1.0.0-beta.1"
 edition = "2024"
 description = "High-performance multi-WAN download accelerator and multipath foundation for Windows 11"
 

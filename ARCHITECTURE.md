@@ -13,7 +13,7 @@ src/
 ├── logs.rs           # Thread-safe ring-buffer diagnostic log store
 ├── net/
 │   ├── discovery.rs  # Windows NetTCPIP discovery + locale-independent ipconfig fallback
-│   ├── binding.rs    # Reusable per-adapter async reqwest::Client builder
+│   ├── binding.rs    # Reusable per-adapter async reqwest::Client + authenticated IP_UNICAST_IF loopback tunnel
 │   ├── win_bind.rs   # Windows IP_UNICAST_IF (setsockopt opt 31, network byte order) TCP pinning
 │   ├── health.rs     # Concurrent connectivity, egress/colo check, OS Rx/Tx counters
 │   └── monitor.rs    # Lock-free throughput/EWMA + effective_bps() (RTT/loss/failure), Retry-After, circuit breaker, quotas
@@ -41,7 +41,7 @@ relay/                # Standalone Linux multipath bonding relay prototype (not 
 ## Download Lifecycle
 
 1. Discover active IPv4 adapters and concurrently verify internet access, latency, and public egress IP/colo (warn if multiple adapters share one egress IP).
-2. Build one reusable async `reqwest::Client` per adapter (no whole-request `.timeout(...)`; uses `connect_timeout` + per-read `read_timeout`).
+2. Build one reusable async `reqwest::Client` per adapter (no whole-request `.timeout(...)`; uses `connect_timeout` + per-read `read_timeout`). On Windows, each adapter client routes outbound traffic through a private, token-authenticated (`BCryptGenRandom`) loopback tunnel whose sockets are strictly pinned with `IP_UNICAST_IF` (opt `31`, network byte order) + `bind(adapter.ipv4)`.
 3. Probe server once (`Range: bytes=0-0`), follow redirects once, validate HTTP `206` and `Content-Range`, capture `total_size`, strong `ETag`, and `Last-Modified`.
 4. Optionally measure concurrent post-TTFB throughput across adapters to seed EWMA estimates.
 5. Pre-allocate `<output>.tlpart` via `set_len(download_size)` — or, if `--resume` is enabled and `<output>.tlmeta` matches the server's strong `ETag`/`Last-Modified` and exact file size, reopen `.tlpart` and seed only uncompleted ranges into the scheduler. Spawn bounded workers (`adapters × workers_per_adapter`).
@@ -64,8 +64,12 @@ relay/                # Standalone Linux multipath bonding relay prototype (not 
 - Proxy flows track adapter + public egress IP in a 25-entry ring buffer; dial failures put an adapter on a 5 s cooldown (falling back to all adapters if every adapter is cooling).
 - Benchmark reports never claim aggregation unless `>=2` adapters actually transferred `app_bytes > 0` in that trial (`aggregation_verified: bool`).
 
+- Hedging never duplicates a healthy, actively progressing chunk onto a slower peer; it fires only on stalls (`>=650 ms` no progress), cooldowns, extreme asymmetry (`>=4×` faster peer), or when a genuinely faster peer is estimated to beat the primary even after connect/TTFB overhead.
+- Download filenames in the desktop UI are sanitized against path traversal and invalid Windows characters; HTTP proxy and GUI listeners enforce handshake read timeouts and strip sensitive hop-by-hop headers (`Proxy-Authorization`, `Proxy-Connection`, `Connection`, `Keep-Alive`).
+- Per-adapter `IP_UNICAST_IF` loopback tunnels bind `127.0.0.1:0` only and require a constant-time-verified `BCryptGenRandom` Basic auth token (`407` otherwise).
+
 ## Remaining Limitations (Not Yet Implemented)
 
-1. Strict Windows `IP_UNICAST_IF` (`setsockopt` opt `31`) custom `hyper` connector for `reqwest` HTTP Range pools (proxy TCP sockets already use `IP_UNICAST_IF`).
-2. Remote multipath bonding relay deployment (VPS + TLS/auth) & WinTUN virtual adapter backend for true single-connection system-wide packet bonding.
-3. Native packaged MSI/NSIS installer (currently distributed as a portable Win64 zip).
+1. Remote multipath bonding relay deployment (VPS + TLS/auth) & WinTUN virtual adapter backend for true single-connection system-wide packet bonding.
+2. Signed MSI/NSIS installer (currently distributed as a portable Win64 zip containing a zero-admin per-user `Install Temporal Loom.bat` / `Uninstall Temporal Loom.bat` installer).
+3. DNS resolution inside the `IP_UNICAST_IF` tunnel and proxy still uses the system resolver (`tokio::net::lookup_host`); per-interface DNS is a future hardening item.

@@ -495,8 +495,14 @@ impl ChunkScheduler {
                     if primary_speed <= 0.0 {
                         return true;
                     }
-                    my_speed > primary_speed * HEDGE_SPEED_RATIO
-                        || primary.started_at.elapsed() >= HEDGE_ELAPSED_THRESHOLD * 2
+                    // Only hedge a healthy progressing chunk when this idle peer is genuinely
+                    // faster AND expected to beat the primary even after connect/TTFB overhead.
+                    if my_speed <= primary_speed * HEDGE_SPEED_RATIO {
+                        return false;
+                    }
+                    let primary_rem_secs = remaining as f64 / primary_speed;
+                    let hedge_est_secs = 0.35 + (remaining as f64 / my_speed);
+                    primary_rem_secs > hedge_est_secs
                 })
                 .max_by_key(|(_, c)| c.end.saturating_sub(c.committed_next))
                 .map(|(i, _)| i);

@@ -1127,3 +1127,47 @@ fn integration_resume_completes_only_missing_chunks_and_verifies_sha256() {
         srv.abort();
     });
 }
+
+#[test]
+fn hedge_does_not_duplicate_healthy_chunk_from_slower_peer() {
+    let speed = SpeedMonitor::new(2);
+    speed.seed_ewma(0, 4.0 * 1_048_576.0);
+    speed.seed_ewma(1, 1.5 * 1_048_576.0);
+    let sched = ChunkScheduler::new(
+        8 * 1024 * 1024,
+        8 * 1024 * 1024,
+        2,
+        speed,
+        4,
+        1,
+        true,
+        false,
+        true,
+    );
+    let p = match sched.next_work(0, 0) {
+        NextWork::Task(t) => t,
+        other => panic!("expected primary task, got {other:?}"),
+    };
+    std::thread::sleep(Duration::from_millis(750));
+    assert!(sched.advance_primary_offset(p.chunk_id, p.attempt_id, 2 * 1024 * 1024));
+    assert!(
+        matches!(sched.next_work(1, 0), NextWork::Wait(_)),
+        "slower peer must not wastefully hedge a healthy progressing chunk"
+    );
+}
+
+#[test]
+fn adapter_client_without_if_index_falls_back_to_local_address() {
+    use temporal_loom::net::build_adapter_client;
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let mut ad = loopback_adapter("LoopbackNoIf");
+        ad.if_index = None;
+        let bound =
+            build_adapter_client(&ad, Duration::from_secs(3), Duration::from_secs(3), 2).unwrap();
+        assert_eq!(bound.strategy.as_str(), "local_address");
+    });
+}

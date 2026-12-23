@@ -22,6 +22,8 @@ use tokio::sync::watch;
 
 const MAX_RECENT_FLOWS: usize = 25;
 const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone)]
 pub struct ProxyAdapterChoice {
@@ -304,7 +306,7 @@ impl MultiWanProxy {
         port: u16,
     ) -> LoomResult<(TcpStream, Arc<AdapterCounters>)> {
         let target = format!("{host}:{port}");
-        let addr = resolve_ipv4(host, port).await?;
+        let addr = resolve_ipv4(host, port, self.connect_timeout).await?;
         let candidates = self.ordered_candidates();
         if candidates.is_empty() {
             return Err(LoomError::NoAdapters(
@@ -382,14 +384,14 @@ impl MultiWanProxy {
         let c2r = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
             loop {
-                match cr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
+                match tokio::time::timeout(RELAY_IDLE_TIMEOUT, cr.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => {
                         if rw.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                         tx_cnt.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
+                    _ => break,
                 }
             }
             let _ = rw.shutdown().await;
@@ -398,14 +400,14 @@ impl MultiWanProxy {
         let r2c = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
             loop {
-                match rr.read(&mut buf).await {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
+                match tokio::time::timeout(RELAY_IDLE_TIMEOUT, rr.read(&mut buf)).await {
+                    Ok(Ok(n)) if n > 0 => {
                         if cw.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                         rx_cnt.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
                     }
+                    _ => break,
                 }
             }
             let _ = cw.shutdown().await;
@@ -449,19 +451,23 @@ impl MultiWanProxy {
     async fn handle_http_client(&self, mut client: TcpStream) -> LoomResult<()> {
         let mut buf = vec![0u8; 8192];
         let mut filled = 0usize;
-        let header_end = loop {
-            if filled >= buf.len() {
-                return Err(LoomError::Http("HTTP proxy header too large".into()));
+        let header_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            loop {
+                if filled >= buf.len() {
+                    return Err(LoomError::Http("HTTP proxy header too large".into()));
+                }
+                let n = client.read(&mut buf[filled..]).await?;
+                if n == 0 {
+                    return Err(LoomError::Network("Client closed before headers".into()));
+                }
+                filled += n;
+                if let Some(pos) = find_double_crlf(&buf[..filled]) {
+                    return Ok(pos);
+                }
             }
-            let n = client.read(&mut buf[filled..]).await?;
-            if n == 0 {
-                return Ok(());
-            }
-            filled += n;
-            if let Some(pos) = find_double_crlf(&buf[..filled]) {
-                break pos;
-            }
-        };
+        })
+        .await
+        .map_err(|_| LoomError::Network("HTTP proxy handshake timed out".into()))??;
 
         let header_text = String::from_utf8_lossy(&buf[..header_end]);
         let mut lines = header_text.lines();
@@ -503,7 +509,15 @@ impl MultiWanProxy {
             Ok((mut remote, counters)) => {
                 let mut rebuilt = format!("{method} {path} {version}\r\n");
                 for line in lines {
-                    if line.to_ascii_lowercase().starts_with("proxy-connection:") {
+                    if line.is_empty() {
+                        continue;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("proxy-connection:")
+                        || lower.starts_with("proxy-authorization:")
+                        || lower.starts_with("connection:")
+                        || lower.starts_with("keep-alive:")
+                    {
                         continue;
                     }
                     rebuilt.push_str(line);
@@ -557,52 +571,64 @@ impl MultiWanProxy {
     }
 
     async fn handle_socks5_client(&self, mut client: TcpStream) -> LoomResult<()> {
-        let mut greeting = [0u8; 2];
-        client.read_exact(&mut greeting).await?;
-        if greeting[0] != 0x05 {
-            return Err(LoomError::Http("Unsupported SOCKS version".into()));
-        }
-        let nmethods = greeting[1] as usize;
-        let mut methods = vec![0u8; nmethods];
-        client.read_exact(&mut methods).await?;
-        if !methods.contains(&0x00) {
-            client.write_all(&[0x05, 0xFF]).await?;
-            return Ok(());
-        }
-        client.write_all(&[0x05, 0x00]).await?;
-
-        let mut req_hdr = [0u8; 4];
-        client.read_exact(&mut req_hdr).await?;
-        if req_hdr[0] != 0x05 || req_hdr[1] != 0x01 {
-            client
-                .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
-                .await?;
-            return Ok(());
-        }
-
-        let host = match req_hdr[3] {
-            0x01 => {
-                let mut ip = [0u8; 4];
-                client.read_exact(&mut ip).await?;
-                Ipv4Addr::from(ip).to_string()
+        let (host, port) = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+            let mut greeting = [0u8; 2];
+            client.read_exact(&mut greeting).await?;
+            if greeting[0] != 0x05 {
+                return Err(LoomError::Http("Unsupported SOCKS version".into()));
             }
-            0x03 => {
-                let mut len = [0u8; 1];
-                client.read_exact(&mut len).await?;
-                let mut domain = vec![0u8; len[0] as usize];
-                client.read_exact(&mut domain).await?;
-                String::from_utf8_lossy(&domain).to_string()
+            let nmethods = greeting[1] as usize;
+            let mut methods = vec![0u8; nmethods];
+            client.read_exact(&mut methods).await?;
+            if !methods.contains(&0x00) {
+                client.write_all(&[0x05, 0xFF]).await?;
+                return Ok((String::new(), 0));
             }
-            _ => {
+            client.write_all(&[0x05, 0x00]).await?;
+
+            let mut req_hdr = [0u8; 4];
+            client.read_exact(&mut req_hdr).await?;
+            if req_hdr[0] != 0x05 || req_hdr[1] != 0x01 {
                 client
-                    .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                    .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await?;
-                return Ok(());
+                return Ok((String::new(), 0));
             }
-        };
-        let mut port_buf = [0u8; 2];
-        client.read_exact(&mut port_buf).await?;
-        let port = u16::from_be_bytes(port_buf);
+
+            let host = match req_hdr[3] {
+                0x01 => {
+                    let mut ip = [0u8; 4];
+                    client.read_exact(&mut ip).await?;
+                    Ipv4Addr::from(ip).to_string()
+                }
+                0x03 => {
+                    let mut len = [0u8; 1];
+                    client.read_exact(&mut len).await?;
+                    if len[0] == 0 {
+                        return Err(LoomError::Http("Empty SOCKS5 domain".into()));
+                    }
+                    let mut domain = vec![0u8; len[0] as usize];
+                    client.read_exact(&mut domain).await?;
+                    String::from_utf8_lossy(&domain).to_string()
+                }
+                _ => {
+                    client
+                        .write_all(&[0x05, 0x08, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                        .await?;
+                    return Ok((String::new(), 0));
+                }
+            };
+            let mut port_buf = [0u8; 2];
+            client.read_exact(&mut port_buf).await?;
+            let port = u16::from_be_bytes(port_buf);
+            Ok((host, port))
+        })
+        .await
+        .map_err(|_| LoomError::Network("SOCKS5 handshake timed out".into()))??;
+
+        if host.is_empty() || port == 0 {
+            return Ok(());
+        }
 
         match self.dial_with_failover("SOCKS5", &host, port).await {
             Ok((remote, counters)) => {
@@ -656,12 +682,13 @@ mod tokio {
     }
 }
 
-async fn resolve_ipv4(host: &str, port: u16) -> LoomResult<SocketAddr> {
+async fn resolve_ipv4(host: &str, port: u16, timeout: Duration) -> LoomResult<SocketAddr> {
     if let Ok(v4) = host.parse::<Ipv4Addr>() {
         return Ok(SocketAddr::new(IpAddr::V4(v4), port));
     }
-    let addrs = tokio::net::lookup_host((host, port))
+    let addrs = tokio::time::timeout(timeout, tokio::net::lookup_host((host, port)))
         .await
+        .map_err(|_| LoomError::Network(format!("DNS lookup timed out for {host}")))?
         .map_err(|e| LoomError::Network(format!("DNS lookup failed for {host}: {e}")))?;
     for a in addrs {
         if a.is_ipv4() {
@@ -679,14 +706,18 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
 
 fn parse_host_port(authority: &str, default_port: u16) -> LoomResult<(String, u16)> {
     let trimmed = authority.trim();
+    if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
+        return Err(LoomError::Http("Invalid target host".into()));
+    }
     if let Some((host, port_s)) = trimmed.rsplit_once(':') {
         let port = port_s
             .parse::<u16>()
             .map_err(|_| LoomError::Http(format!("Invalid port in '{authority}'")))?;
+        if host.is_empty() || port == 0 {
+            return Err(LoomError::Http(format!("Invalid authority '{authority}'")));
+        }
         Ok((host.to_string(), port))
-    } else if !trimmed.is_empty() {
-        Ok((trimmed.to_string(), default_port))
     } else {
-        Err(LoomError::Http("Empty target host".into()))
+        Ok((trimmed.to_string(), default_port))
     }
 }

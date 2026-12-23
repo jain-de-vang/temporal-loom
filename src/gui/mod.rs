@@ -342,16 +342,18 @@ impl AppState {
         } else {
             dir.trim().to_string()
         };
-        let fname = if filename.trim().is_empty() {
+        let raw_name = if filename.trim().is_empty() {
             url.split('/')
                 .next_back()
                 .and_then(|s| s.split('?').next())
+                .and_then(|s| s.split('#').next())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("temporal_loom_download.bin")
                 .to_string()
         } else {
             filename.trim().to_string()
         };
+        let fname = sanitize_filename(&raw_name);
         let output_path = Path::new(&target_dir)
             .join(&fname)
             .to_string_lossy()
@@ -643,6 +645,28 @@ impl AppState {
     }
 }
 
+fn sanitize_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
+    let cleaned: String = base
+        .chars()
+        .filter(|&c| {
+            !matches!(
+                c,
+                '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '\0'..='\x1f'
+            )
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "temporal_loom_download.bin".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 fn friendly_error(err: &LoomError) -> String {
     match err {
         LoomError::RangeNotSupported(_) => {
@@ -656,6 +680,19 @@ fn friendly_error(err: &LoomError) -> String {
         LoomError::RateLimited { .. } => {
             "The server temporarily rate-limited requests (HTTP 429/503). Wait a moment and retry."
                 .into()
+        }
+        LoomError::NoAdapters(_) => {
+            "No online network connections are enabled. Check your Wi-Fi/USB tethering and click Refresh Adapters."
+                .into()
+        }
+        LoomError::QuotaExceeded(_) => {
+            "All active connections reached their configured data usage limit.".into()
+        }
+        LoomError::Integrity(msg) => {
+            format!("Safety check failed before saving the file ({msg}). No corrupted file was kept.")
+        }
+        LoomError::Io(io_err) => {
+            format!("Could not write the file to disk ({io_err}). Check free space and folder permissions.")
         }
         LoomError::Cancelled => "Download stopped cleanly.".into(),
         other => other.to_string(),
@@ -756,17 +793,59 @@ fn launch_app_window(url: &str) {
 }
 
 async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
-    let mut buf = vec![0u8; 32 * 1024];
-    let n = stream.read(&mut buf).await?;
-    if n == 0 {
-        return Ok(());
+    let mut buf = Vec::with_capacity(8192);
+    let mut tmp = [0u8; 4096];
+    let header_end = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if buf.len() > 64 * 1024 {
+                return Err(LoomError::Http("Request header too large".into()));
+            }
+            let n = stream.read(&mut tmp).await?;
+            if n == 0 {
+                return Err(LoomError::Network("Client closed".into()));
+            }
+            buf.extend_from_slice(&tmp[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4) {
+                return Ok(pos);
+            }
+        }
+    })
+    .await
+    .map_err(|_| LoomError::Network("GUI HTTP request timed out".into()))??;
+
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let content_len = head
+        .lines()
+        .find_map(|line| {
+            let (k, v) = line.split_once(':')?;
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                v.trim().parse::<usize>().ok()
+            } else {
+                None
+            }
+        })
+        .unwrap_or(0)
+        .min(64 * 1024);
+    if buf.len() < header_end + content_len {
+        let _ = tokio::time::timeout(Duration::from_secs(10), async {
+            while buf.len() < header_end + content_len {
+                let n = stream.read(&mut tmp).await?;
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await;
     }
-    let req = String::from_utf8_lossy(&buf[..n]);
-    let (head, body) = req.split_once("\r\n\r\n").unwrap_or((&req, ""));
+    let body_end = (header_end + content_len).min(buf.len());
+    let body = String::from_utf8_lossy(&buf[header_end..body_end]).to_string();
     let first = head.lines().next().unwrap_or("");
     let mut parts = first.split_whitespace();
     let method = parts.next().unwrap_or("GET");
     let path = parts.next().unwrap_or("/");
+    let body = body.as_str();
 
     match (method, path) {
         ("GET", "/") | ("GET", "/index.html") => {
@@ -856,6 +935,15 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
         }
         ("POST", "/api/settings") => {
             let parsed = AppSettings::from_json(body);
+            if parsed.http_proxy_port == parsed.socks5_proxy_port {
+                return write_resp(
+                    &mut stream,
+                    "400 Bad Request",
+                    "text/plain",
+                    "HTTP and SOCKS5 proxy ports must be different.",
+                )
+                .await;
+            }
             {
                 let mut cur = state.settings.write().unwrap();
                 cur.auto_select_adapters = parsed.auto_select_adapters;
