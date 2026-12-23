@@ -1,0 +1,18 @@
+[package]
+name = "temporal-loom"
+version = "1.0.0-alpha.1"
+edition = "2024"
+description = "High-performance multi-WAN download accelerator and multipath foundation for Windows 11"
+
+[lib]
+name = "temporal_loom"
+path = "src/lib.rs"
+
+[[bin]]
+name = "temporal-loom"
+path = "src/main.rs"
+
+[dependencies]
+reqwest = { version = "0.12", features = ["rustls-tls"] }
+sha2 = "0.10"
+tokio = { version = "1", features = ["rt-multi-thread", "sync", "time", "net", "io-util"] }
