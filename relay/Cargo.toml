@@ -1,0 +1,5 @@
+[package]
+name = "temporal-loom-relay"
+version = "0.1.0-prototype"
+edition = "2024"
+description = "Prototype Linux multipath bonding relay for Temporal Loom (NOT YET PRODUCTION-ENCRYPTED)"

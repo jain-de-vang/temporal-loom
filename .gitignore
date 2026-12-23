@@ -1,4 +1,6 @@
 /target
+/relay/target
+/dist
 *.tlpart
 *.bin
 *.tmp

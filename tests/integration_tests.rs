@@ -805,3 +805,179 @@ fn windows_pinned_tcp_connect_loopback() {
         let _ = accept.await;
     });
 }
+
+#[test]
+fn settings_round_trip_pretty_and_compact_json() {
+    use temporal_loom::settings::AppSettings;
+
+    let mut s = AppSettings::default();
+    s.auto_select_adapters = false;
+    s.enabled_adapter_ips = vec!["192.168.10.5".into(), "10.193.238.192".into()];
+    s.chunk_size_mb = 8;
+    s.workers_per_adapter = 3;
+    s.data_quotas_mb.insert("10.193.238.192".into(), 500);
+    s.download_dir = r"C:\Users\Test\Downloads".into();
+
+    let pretty = s.to_json();
+    let parsed = AppSettings::from_json(&pretty);
+    assert!(!parsed.auto_select_adapters);
+    assert_eq!(parsed.enabled_adapter_ips.len(), 2);
+    assert_eq!(parsed.chunk_size_mb, 8);
+    assert_eq!(parsed.workers_per_adapter, 3);
+    assert_eq!(parsed.data_quotas_mb.get("10.193.238.192"), Some(&500));
+    assert_eq!(parsed.download_dir, r"C:\Users\Test\Downloads");
+
+    // Compact single-line JSON (as posted by the desktop UI JS).
+    let compact = r#"{"auto_select_adapters":true,"enable_hedging":false,"chunk_size_mb":12,"workers_per_adapter":4,"http_proxy_port":9090,"socks5_proxy_port":1090,"download_dir":"D:\\DL"}"#;
+    let cp = AppSettings::from_json(compact);
+    assert!(cp.auto_select_adapters);
+    assert!(!cp.enable_hedging);
+    assert_eq!(cp.chunk_size_mb, 12);
+    assert_eq!(cp.workers_per_adapter, 4);
+    assert_eq!(cp.http_proxy_port, 9090);
+    assert_eq!(cp.socks5_proxy_port, 1090);
+    assert_eq!(cp.download_dir, r"D:\DL");
+}
+
+#[test]
+fn health_probe_history_scores_latency_loss_and_offline() {
+    use temporal_loom::net::ProbeHistory;
+
+    let mut h = ProbeHistory::default();
+    assert_eq!(h.metrics().status, "Checking");
+
+    for rtt in [20.0, 22.0, 21.0, 23.0] {
+        h.record(Some(rtt));
+    }
+    let m = h.metrics();
+    assert_eq!(m.status, "Healthy");
+    assert_eq!(m.packet_loss_pct, 0.0);
+    assert!(m.stability_score >= 95);
+
+    let mut bad = ProbeHistory::default();
+    bad.record(None);
+    bad.record(None);
+    assert_eq!(bad.metrics().status, "Offline");
+    assert_eq!(bad.metrics().packet_loss_pct, 100.0);
+}
+
+#[test]
+fn proxy_http_connect_and_socks5_with_automatic_failover() {
+    use temporal_loom::logs::LogBuffer;
+    use temporal_loom::proxy::{MultiWanProxy, ProxyAdapterChoice};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        // Echo TCP server.
+        let echo_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let echo_addr = echo_listener.local_addr().unwrap();
+        let echo_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = echo_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 64];
+                    if let Ok(n) = s.read(&mut buf).await {
+                        if n > 0 {
+                            let _ = s.write_all(&buf[..n]).await;
+                        }
+                    }
+                });
+            }
+        });
+
+        let dead = NetworkAdapter {
+            if_index: Some(99),
+            alias: "Dead".into(),
+            description: "Unbindable".into(),
+            ipv4: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            gateway: None,
+            route_metric: Some(500),
+            prefix_len: Some(24),
+            is_up: true,
+        };
+        let proxy = MultiWanProxy::new(Duration::from_millis(400), LogBuffer::new());
+        proxy.update_adapters(vec![
+            ProxyAdapterChoice {
+                adapter: dead,
+                weight: 1,
+            },
+            ProxyAdapterChoice {
+                adapter: loopback_adapter("Healthy"),
+                weight: 1,
+            },
+        ]);
+
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        drop(http_listener);
+        let socks_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let socks_addr = socks_listener.local_addr().unwrap();
+        drop(socks_listener);
+
+        let p1 = proxy.clone();
+        let rx1 = stop_rx.clone();
+        let h1 = tokio::spawn(async move { p1.run_http_proxy(http_addr, rx1).await });
+        let p2 = proxy.clone();
+        let h2 = tokio::spawn(async move { p2.run_socks5_proxy(socks_addr, stop_rx).await });
+        tokio::time::sleep(Duration::from_millis(80)).await;
+
+        // Test HTTP CONNECT through proxy (must failover seamlessly if Dead is picked first).
+        let mut hc = tokio::net::TcpStream::connect(http_addr).await.unwrap();
+        let req = format!("CONNECT {echo_addr} HTTP/1.1\r\nHost: {echo_addr}\r\n\r\n");
+        hc.write_all(req.as_bytes()).await.unwrap();
+        let mut resp = [0u8; 64];
+        let n = hc.read(&mut resp).await.unwrap();
+        assert!(String::from_utf8_lossy(&resp[..n]).contains("200 Connection Established"));
+        hc.write_all(b"hello-http").await.unwrap();
+        let mut echo = [0u8; 10];
+        hc.read_exact(&mut echo).await.unwrap();
+        assert_eq!(&echo, b"hello-http");
+
+        // Test SOCKS5 CONNECT through proxy.
+        let mut sc = tokio::net::TcpStream::connect(socks_addr).await.unwrap();
+        sc.write_all(&[0x05, 0x01, 0x00]).await.unwrap();
+        let mut greet_resp = [0u8; 2];
+        sc.read_exact(&mut greet_resp).await.unwrap();
+        assert_eq!(greet_resp, [0x05, 0x00]);
+        let port_be = echo_addr.port().to_be_bytes();
+        sc.write_all(&[0x05, 0x01, 0x00, 0x01, 127, 0, 0, 1, port_be[0], port_be[1]])
+            .await
+            .unwrap();
+        let mut conn_resp = [0u8; 10];
+        sc.read_exact(&mut conn_resp).await.unwrap();
+        assert_eq!(conn_resp[1], 0x00);
+        sc.write_all(b"hello-socks").await.unwrap();
+        let mut secho = [0u8; 11];
+        sc.read_exact(&mut secho).await.unwrap();
+        assert_eq!(&secho, b"hello-socks");
+
+        let snap = proxy.snapshot(true, &http_addr.to_string(), &socks_addr.to_string());
+        assert_eq!(snap.total_connections, 2);
+        assert!(
+            snap.total_failovers >= 1,
+            "expected at least one automatic failover from Dead -> Healthy"
+        );
+
+        let _ = stop_tx.send(true);
+        let _ = h1.await;
+        let _ = h2.await;
+        echo_task.abort();
+    });
+}
+
+#[test]
+fn gui_state_json_has_expected_sections() {
+    let state = temporal_loom::gui::AppState::new();
+    let json = state.state_json();
+    assert!(json.contains("\"adapters\":["));
+    assert!(json.contains("\"download\":{"));
+    assert!(json.contains("\"proxy\":{"));
+    assert!(json.contains("\"settings\":{"));
+    assert!(json.contains("\"logs\":["));
+}

@@ -1,0 +1,454 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Temporal Loom — Multi-WAN Manager</title>
+<style>
+:root{
+  --bg:#0b0f17;--panel:#121926;--panel-2:#172133;--border:#24314a;
+  --text:#e8eefc;--muted:#93a4c3;--accent:#4da3ff;--accent-2:#2dd4bf;
+  --ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;--shadow:0 12px 32px rgba(0,0,0,.35);
+  font-family:"Segoe UI Variable","Segoe UI",system-ui,-apple-system,sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:radial-gradient(1200px 600px at 85% -10%,rgba(77,163,255,.12),transparent),var(--bg);color:var(--text);min-height:100vh;display:flex}
+.sidebar{width:236px;background:rgba(14,20,31,.94);border-right:1px solid var(--border);padding:20px 14px;display:flex;flex-direction:column;gap:8px;position:sticky;top:0;height:100vh}
+.brand{display:flex;align-items:center;gap:10px;padding:6px 10px 18px}
+.logo{width:34px;height:34px;border-radius:10px;background:linear-gradient(135deg,var(--accent),var(--accent-2));display:grid;place-items:center;font-weight:800;color:#08101d;box-shadow:0 4px 16px rgba(77,163,255,.35)}
+.brand h1{font-size:15px;margin:0;letter-spacing:.2px}.brand span{font-size:11px;color:var(--muted)}
+.nav-btn{border:0;background:transparent;color:var(--muted);padding:10px 12px;border-radius:10px;text-align:left;font-size:13.5px;cursor:pointer;display:flex;align-items:center;gap:10px;transition:.15s}
+.nav-btn:hover{background:rgba(255,255,255,.04);color:var(--text)}
+.nav-btn.active{background:rgba(77,163,255,.14);color:#fff;font-weight:600;box-shadow:inset 3px 0 0 var(--accent)}
+.sidebar-foot{margin-top:auto;padding:12px;border:1px solid var(--border);border-radius:12px;background:var(--panel);font-size:11.5px;color:var(--muted);line-height:1.45}
+.main{flex:1;padding:24px 28px;max-width:1180px;overflow-x:hidden}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;margin-bottom:20px;flex-wrap:wrap}
+.title h2{margin:0;font-size:22px}.title p{margin:4px 0 0;font-size:12.5px;color:var(--muted)}
+.actions{display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+.btn{border:1px solid var(--border);background:var(--panel-2);color:var(--text);padding:9px 16px;border-radius:10px;font-size:13px;font-weight:600;cursor:pointer;transition:.15s}
+.btn:hover{border-color:var(--accent);transform:translateY(-1px)}
+.btn.primary{background:linear-gradient(135deg,var(--accent),#2f80ed);border-color:transparent;color:#fff}
+.btn.danger{background:rgba(239,68,68,.16);border-color:rgba(239,68,68,.4);color:#fecaca}
+.btn.good{background:rgba(34,197,94,.16);border-color:rgba(34,197,94,.4);color:#bbf7d0}
+.btn.small{padding:6px 10px;font-size:12px;border-radius:8px}
+.grid{display:grid;gap:16px}
+.grid.cols-3{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+.grid.cols-2{grid-template-columns:repeat(auto-fit,minmax(340px,1fr))}
+.card{background:var(--panel);border:1px solid var(--border);border-radius:14px;padding:18px;box-shadow:var(--shadow)}
+.kpi-label{font-size:12px;color:var(--muted);margin-bottom:6px;text-transform:uppercase;letter-spacing:.4px}
+.kpi-val{font-size:28px;font-weight:700;line-height:1.1}.kpi-sub{font-size:12px;color:var(--muted);margin-top:6px}
+.spark{width:100%;height:74px;margin-top:10px}
+.adapter-head{display:flex;justify-content:space-between;align-items:flex-start;gap:10px;margin-bottom:12px}
+.adapter-title{font-weight:700;font-size:15px}.adapter-ip{font-size:12px;color:var(--muted);margin-top:2px}
+.badge{display:inline-flex;align-items:center;gap:6px;padding:4px 9px;border-radius:999px;font-size:11.5px;font-weight:600}
+.badge.healthy{background:rgba(34,197,94,.16);color:#86efac}
+.badge.fair{background:rgba(245,158,11,.18);color:#fde68a}
+.badge.degraded,.badge.offline{background:rgba(239,68,68,.16);color:#fca5a5}
+.badge.info{background:rgba(77,163,255,.16);color:#93c5fd}
+.dot{width:7px;height:7px;border-radius:50%;background:currentColor}
+.metrics-row{display:grid;grid-template-columns:repeat(4,1fr);gap:8px;margin:12px 0;padding:10px;border-radius:10px;background:rgba(255,255,255,.025)}
+.metric-cell .ml{font-size:10.5px;color:var(--muted)}.metric-cell .mv{font-size:13.5px;font-weight:600;margin-top:2px}
+.meta{font-size:11.5px;color:var(--muted);display:flex;justify-content:space-between;gap:8px;flex-wrap:wrap;margin-top:8px}
+.banner{padding:12px 15px;border-radius:12px;background:rgba(77,163,255,.09);border:1px solid rgba(77,163,255,.28);font-size:12.5px;color:#cfe3ff;line-height:1.45;margin-bottom:16px}
+.banner.warn{background:rgba(245,158,11,.1);border-color:rgba(245,158,11,.35);color:#fde68a}
+.section{display:none}.section.active{display:block}
+.field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
+.field label{font-size:12px;color:var(--muted);font-weight:600}
+input[type=text],input[type=number]{width:100%;background:#0e1522;border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:9px;font-size:13px;outline:none}
+input:focus{border-color:var(--accent)}
+.switch-row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.05);font-size:13px}
+.progress-wrap{height:14px;background:#0e1522;border-radius:999px;overflow:hidden;border:1px solid var(--border);margin:10px 0}
+.progress-bar{height:100%;width:0;background:linear-gradient(90deg,var(--accent),var(--accent-2));transition:width .25s}
+.log-box{background:#090d14;border:1px solid var(--border);border-radius:12px;padding:12px;height:310px;overflow-y:auto;font-family:"Cascadia Mono",Consolas,monospace;font-size:11.5px;line-height:1.55}
+.log-INFO{color:#b8c7e0}.log-WARN{color:#fbbf24}.log-ERROR{color:#f87171}
+table{width:100%;border-collapse:collapse;font-size:12.5px}
+th,td{padding:9px 8px;border-bottom:1px solid rgba(255,255,255,.06);text-align:left}
+th{color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.35px}
+code{background:#0e1522;padding:2px 6px;border-radius:6px;font-size:12px;color:#9fd3ff}
+.toast{position:fixed;right:22px;bottom:22px;background:#1a2538;border:1px solid var(--accent);padding:10px 16px;border-radius:10px;font-size:12.5px;opacity:0;transform:translateY(10px);transition:.2s;pointer-events:none}
+.toast.show{opacity:1;transform:translateY(0)}
+</style>
+</head>
+<body>
+<aside class="sidebar">
+  <div class="brand">
+    <div class="logo">TL</div>
+    <div><h1>Temporal Loom</h1><span id="verLabel">Multi-WAN Manager</span></div>
+  </div>
+  <button class="nav-btn active" data-tab="overview">Overview</button>
+  <button class="nav-btn" data-tab="downloads">Download Manager</button>
+  <button class="nav-btn" data-tab="proxy">Load Balancer Proxy</button>
+  <button class="nav-btn" data-tab="settings">Settings &amp; Logs</button>
+  <button class="nav-btn" data-tab="bonding">Relay Bonding</button>
+  <div class="sidebar-foot">
+    <div><strong style="color:#fff">User-Space Safe</strong></div>
+    <div>No kernel drivers, no firewall changes, and no administrator rights required.</div>
+  </div>
+</aside>
+
+<main class="main">
+  <div class="topbar">
+    <div class="title">
+      <h2 id="pageTitle">Connection Overview</h2>
+      <p id="pageSub">Real-time multi-WAN monitoring, health scoring, and adaptive control</p>
+    </div>
+    <div class="actions">
+      <span id="engineBadge" class="badge info"><span class="dot"></span>Connecting…</span>
+      <button class="btn small" id="refreshBtn">Refresh Adapters</button>
+      <button class="btn primary" id="toggleProxyBtn">Start Load Balancer</button>
+    </div>
+  </div>
+
+  <!-- OVERVIEW -->
+  <section id="tab-overview" class="section active">
+    <div class="banner">
+      <strong>How Temporal Loom works:</strong> Parallel HTTP Range downloads combine multiple connections for compatible files. The local Load Balancer proxy distributes <em>separate</em> app/browser connections with automatic failover. True single-connection system-wide packet bonding requires a remote Linux relay (see <strong>Relay Bonding</strong>).
+    </div>
+    <div class="grid cols-3" style="margin-bottom:16px">
+      <div class="card">
+        <div class="kpi-label">Combined Download</div>
+        <div class="kpi-val" id="totalRxVal">0.00 MB/s</div>
+        <div class="kpi-sub" id="totalRxMbps">0.00 Mbps</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Combined Upload</div>
+        <div class="kpi-val" id="totalTxVal">0.00 MB/s</div>
+        <div class="kpi-sub" id="totalTxMbps">0.00 Mbps</div>
+      </div>
+      <div class="card">
+        <div class="kpi-label">Active Adapters</div>
+        <div class="kpi-val" id="activeCountVal">0 / 0</div>
+        <div class="kpi-sub" id="modeSub">Automatic selection</div>
+      </div>
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <div class="kpi-label" style="margin:0">Combined Throughput History (last 60s)</div>
+        <span style="font-size:11.5px;color:var(--muted)"><span style="color:var(--accent)">●</span> Download &nbsp; <span style="color:var(--accent-2)">●</span> Upload</span>
+      </div>
+      <svg id="sparkSvg" class="spark" viewBox="0 0 600 74" preserveAspectRatio="none"></svg>
+    </div>
+    <div id="adapterCards" class="grid cols-2"></div>
+  </section>
+
+  <!-- DOWNLOADS -->
+  <section id="tab-downloads" class="section">
+    <div class="card" style="margin-bottom:16px">
+      <h3 style="margin:0 0 12px">Accelerated Multi-WAN Download</h3>
+      <div class="field">
+        <label>Direct Download URL (must support HTTP Range requests)</label>
+        <input id="dlUrl" type="text" placeholder="https://fsn1-speed.hetzner.com/100MB.bin" />
+      </div>
+      <div class="grid cols-2">
+        <div class="field">
+          <label>Save As Filename (optional)</label>
+          <input id="dlName" type="text" placeholder="auto-detected from URL" />
+        </div>
+        <div class="field">
+          <label>Save Folder</label>
+          <input id="dlDir" type="text" />
+        </div>
+      </div>
+      <div class="actions">
+        <button class="btn primary" id="startDlBtn">Accelerate Download</button>
+        <button class="btn danger" id="cancelDlBtn" disabled>Cancel</button>
+        <button class="btn" id="openFolderBtn">Open Download Folder</button>
+      </div>
+    </div>
+    <div class="card" id="dlStatusCard">
+      <div style="display:flex;justify-content:space-between;align-items:center">
+        <strong id="dlStateLabel">Idle</strong>
+        <span id="dlSpeedLabel" style="color:var(--accent);font-weight:600">0.00 MB/s</span>
+      </div>
+      <div class="progress-wrap"><div class="progress-bar" id="dlBar"></div></div>
+      <div class="meta">
+        <span id="dlBytesLabel">0.00 / 0.00 MiB</span>
+        <span id="dlSimLabel">Simultaneous: 0.0%</span>
+      </div>
+      <div id="dlDetail" style="margin-top:12px;font-size:12.5px;color:var(--muted)"></div>
+    </div>
+  </section>
+
+  <!-- PROXY -->
+  <section id="tab-proxy" class="section">
+    <div class="card" style="margin-bottom:16px">
+      <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap">
+        <div>
+          <h3 style="margin:0">Local Multi-WAN Load Balancer</h3>
+          <p style="margin:4px 0 0;font-size:12.5px;color:var(--muted)">Routes separate TCP/HTTPS connections across healthy adapters using Windows <code>IP_UNICAST_IF</code> with automatic failover.</p>
+        </div>
+        <button class="btn primary" id="proxyTabToggleBtn">Start Proxy</button>
+      </div>
+      <div class="grid cols-3" style="margin-top:16px">
+        <div style="padding:12px;border-radius:10px;background:var(--panel-2)">
+          <div class="kpi-label">HTTP / HTTPS Proxy</div>
+          <code id="httpAddrCode">127.0.0.1:8899</code>
+        </div>
+        <div style="padding:12px;border-radius:10px;background:var(--panel-2)">
+          <div class="kpi-label">SOCKS5 Proxy</div>
+          <code id="socksAddrCode">127.0.0.1:1080</code>
+        </div>
+        <div style="padding:12px;border-radius:10px;background:var(--panel-2)">
+          <div class="kpi-label">Connections / Failovers</div>
+          <strong id="proxyConnSummary">0 active · 0 total · 0 failovers</strong>
+        </div>
+      </div>
+      <p style="font-size:12px;color:var(--muted);margin:14px 0 0">
+        Quick test: <code>curl.exe -x http://127.0.0.1:8899 https://www.cloudflare.com/cdn-cgi/trace</code>
+      </p>
+    </div>
+    <div class="card">
+      <h4 style="margin:0 0 10px">Per-Adapter Proxy Traffic</h4>
+      <table>
+        <thead><tr><th>Adapter</th><th>IPv4</th><th>Connections</th><th>Downloaded</th><th>Uploaded</th><th>Failovers</th></tr></thead>
+        <tbody id="proxyTableBody"><tr><td colspan="6" style="color:var(--muted)">No proxy traffic yet.</td></tr></tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- SETTINGS & LOGS -->
+  <section id="tab-settings" class="section">
+    <div class="grid cols-2" style="margin-bottom:16px">
+      <div class="card">
+        <h3 style="margin:0 0 12px">Settings</h3>
+        <div class="switch-row"><span>Automatic adapter selection</span><input id="setAuto" type="checkbox" /></div>
+        <div class="switch-row"><span>Tail-chunk hedging</span><input id="setHedge" type="checkbox" /></div>
+        <div class="switch-row"><span>Ultra-slow peer gating (&lt;10%)</span><input id="setGate" type="checkbox" /></div>
+        <div class="switch-row"><span>Verify SHA-256 before finalizing</span><input id="setSha" type="checkbox" /></div>
+        <div class="grid cols-2" style="margin-top:12px">
+          <div class="field"><label>Chunk Size (MiB)</label><input id="setChunk" type="number" min="1" max="64" /></div>
+          <div class="field"><label>Workers / Adapter</label><input id="setWorkers" type="number" min="1" max="16" /></div>
+          <div class="field"><label>HTTP Proxy Port</label><input id="setHttpPort" type="number" min="1024" max="65535" /></div>
+          <div class="field"><label>SOCKS5 Proxy Port</label><input id="setSocksPort" type="number" min="1024" max="65535" /></div>
+        </div>
+        <div class="field"><label>Default Download Folder</label><input id="setDlDir" type="text" /></div>
+        <div class="field"><label>Future Relay Endpoint (optional)</label><input id="setRelay" type="text" placeholder="udp://your-vps.example.com:51880" /></div>
+        <button class="btn primary" id="saveSettingsBtn">Save Settings</button>
+      </div>
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:10px">
+          <h3 style="margin:0">Diagnostic Logs</h3>
+          <button class="btn small" id="clearLogsBtn">Clear</button>
+        </div>
+        <div id="logBox" class="log-box"></div>
+      </div>
+    </div>
+  </section>
+
+  <!-- BONDING -->
+  <section id="tab-bonding" class="section">
+    <div class="banner warn">
+      <strong>Status: Relay Prototype Included — Not Tested End-to-End Against a Remote VPS.</strong> No hosting has been purchased or deployed, and no Windows virtual adapter driver has been installed.
+    </div>
+    <div class="card" style="margin-bottom:16px">
+      <h3 style="margin:0 0 8px">Why True System-Wide Bonding Needs a Remote Relay</h3>
+      <p style="font-size:13px;color:var(--muted);line-height:1.6;margin:0">
+        Your Wi-Fi and Jio connections have two different public IP addresses. A normal website only sees one source IP per TCP connection, so without a relay server:
+      </p>
+      <ul style="font-size:13px;color:var(--text);line-height:1.7">
+        <li><strong>HTTP Range Accelerator (Working Now):</strong> Splits compatible large downloads across both connections and verifies SHA-256.</li>
+        <li><strong>Local Multi-WAN Proxy (Working Now):</strong> Spreads <em>separate</em> browser/app connections across both adapters via Windows <code>IP_UNICAST_IF</code> with failover.</li>
+        <li><strong>Relay-Based Bonding (Deployable Prototype in <code>relay/</code>):</strong> Splits a <em>single</em> encrypted session across both connections to a Linux VPS, reorders packets, and exits through one public IP — just like Speedify.</li>
+      </ul>
+    </div>
+    <div class="card">
+      <h4 style="margin:0 0 8px">Linux Relay Component (<code>relay/</code>)</h4>
+      <p style="font-size:12.5px;color:var(--muted);line-height:1.6;margin:0">
+        A standalone Rust relay crate (<code>temporal-loom-relay</code>) is included in this repository with HMAC/PSK session authentication, sequence-numbered multipath framing, deduplication/reordering buffer, path heartbeats, and deployment instructions in <code>relay/DEPLOY.md</code> (estimated VPS cost: $4–$6/month).
+      </p>
+    </div>
+  </section>
+</main>
+<div id="toast" class="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+let rxHist = [], txHist = [], settingsLoaded = false;
+
+function toast(msg){
+  const t=$('toast'); t.textContent=msg; t.classList.add('show');
+  setTimeout(()=>t.classList.remove('show'),2400);
+}
+function fmtRate(bps){return (bps/1048576).toFixed(2)+' MB/s';}
+function fmtMbps(bps){return ((bps*8)/1e6).toFixed(2)+' Mbps';}
+function fmtMiB(b){return (b/1048576).toFixed(2)+' MiB';}
+function esc(s){return String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+
+document.querySelectorAll('.nav-btn').forEach(btn=>{
+  btn.onclick=()=>{
+    document.querySelectorAll('.nav-btn').forEach(b=>b.classList.remove('active'));
+    document.querySelectorAll('.section').forEach(s=>s.classList.remove('active'));
+    btn.classList.add('active');
+    const tab=btn.dataset.tab;
+    $('tab-'+tab).classList.add('active');
+    const titles={
+      overview:['Connection Overview','Real-time multi-WAN monitoring, health scoring, and adaptive control'],
+      downloads:['Download Manager','Accelerate direct HTTP Range downloads across multiple connections'],
+      proxy:['Load Balancer Proxy','Distribute separate app connections using Windows IP_UNICAST_IF'],
+      settings:['Settings & Logs','Persistent configuration and real-time diagnostic logs'],
+      bonding:['Relay Bonding','Architecture and deployable Linux relay prototype status']
+    };
+    $('pageTitle').textContent=titles[tab][0];
+    $('pageSub').textContent=titles[tab][1];
+  };
+});
+
+function drawSpark(){
+  const svg=$('sparkSvg'), W=600, H=74;
+  const maxVal=Math.max(1024*100,...rxHist,...txHist);
+  const path=arr=>{
+    if(arr.length<2) return '';
+    return arr.map((v,i)=>`${i===0?'M':'L'}${(i/(Math.max(arr.length-1,1))*W).toFixed(1)},${(H-4-(v/maxVal)*(H-10)).toFixed(1)}`).join(' ');
+  };
+  svg.innerHTML=`<path d="${path(rxHist)}" fill="none" stroke="#4da3ff" stroke-width="2.4" stroke-linejoin="round"/>
+                 <path d="${path(txHist)}" fill="none" stroke="#2dd4bf" stroke-width="2" stroke-linejoin="round"/>`;
+}
+
+async function api(url,opts){
+  const r=await fetch(url,opts);
+  if(!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function poll(){
+  try{
+    const d=await api('/api/state');
+    $('verLabel').textContent='v'+d.version;
+    const proxyRunning=d.proxy.running;
+    $('engineBadge').className='badge '+(proxyRunning?'healthy':'info');
+    $('engineBadge').innerHTML=`<span class="dot"></span>${proxyRunning?'Load Balancer Active':'Monitoring'}`;
+    $('toggleProxyBtn').textContent=proxyRunning?'Stop Load Balancer':'Start Load Balancer';
+    $('toggleProxyBtn').className='btn '+(proxyRunning?'danger':'primary');
+    $('proxyTabToggleBtn').textContent=proxyRunning?'Stop Proxy':'Start Proxy';
+    $('proxyTabToggleBtn').className='btn '+(proxyRunning?'danger':'primary');
+
+    $('totalRxVal').textContent=fmtRate(d.total_rx_bps);
+    $('totalRxMbps').textContent=fmtMbps(d.total_rx_bps);
+    $('totalTxVal').textContent=fmtRate(d.total_tx_bps);
+    $('totalTxMbps').textContent=fmtMbps(d.total_tx_bps);
+    const enabledCount=d.adapters.filter(a=>a.enabled && a.status!=='Offline').length;
+    $('activeCountVal').textContent=`${enabledCount} / ${d.adapters.length}`;
+    $('modeSub').textContent=d.settings.auto_select_adapters?'Automatic selection':'Manual selection';
+
+    rxHist.push(d.total_rx_bps); txHist.push(d.total_tx_bps);
+    if(rxHist.length>60){rxHist.shift();txHist.shift();}
+    drawSpark();
+
+    $('adapterCards').innerHTML=d.adapters.map(a=>{
+      const cls=a.status.toLowerCase();
+      return `<div class="card">
+        <div class="adapter-head">
+          <div>
+            <div class="adapter-title">${esc(a.alias)}</div>
+            <div class="adapter-ip">${esc(a.ipv4)} · ${esc(a.egress_ip||'Checking egress…')} ${a.colo?'('+esc(a.colo)+')':''}</div>
+          </div>
+          <span class="badge ${cls}"><span class="dot"></span>${esc(a.status)}</span>
+        </div>
+        <div class="metrics-row">
+          <div class="metric-cell"><div class="ml">Download</div><div class="mv">${fmtRate(a.rx_bps)}</div></div>
+          <div class="metric-cell"><div class="ml">Upload</div><div class="mv">${fmtRate(a.tx_bps)}</div></div>
+          <div class="metric-cell"><div class="ml">Latency</div><div class="mv">${a.rtt_ms!=null?a.rtt_ms.toFixed(0)+' ms':'—'}</div></div>
+          <div class="metric-cell"><div class="ml">Loss / Stab.</div><div class="mv">${a.loss_pct.toFixed(0)}% / ${a.stability}%</div></div>
+        </div>
+        <div class="meta">
+          <span>IfIndex: ${a.if_index??'n/a'} · Metric: ${a.metric??'n/a'} · ${a.unicast_if?'IP_UNICAST_IF OK':'bind-only'}</span>
+          <button class="btn small ${a.enabled?'good':''}" onclick="toggleAdapter('${esc(a.ipv4)}',${!a.enabled})">${a.enabled?'Enabled':'Paused'}</button>
+        </div>
+      </div>`;
+    }).join('');
+
+    // Download status
+    const dl=d.download;
+    $('dlStateLabel').textContent=dl.state;
+    $('dlSpeedLabel').textContent=fmtRate(dl.instant_bps);
+    const pct=dl.total_bytes>0?(dl.downloaded_bytes*100/dl.total_bytes):0;
+    $('dlBar').style.width=Math.min(100,pct).toFixed(1)+'%';
+    $('dlBytesLabel').textContent=`${fmtMiB(dl.downloaded_bytes)} / ${fmtMiB(dl.total_bytes)} (${pct.toFixed(1)}%)`;
+    $('dlSimLabel').textContent=`Simultaneous: ${dl.simultaneous_pct.toFixed(1)}%`;
+    $('startDlBtn').disabled=dl.running;
+    $('cancelDlBtn').disabled=!dl.running;
+    let detail='';
+    if(dl.error) detail=`<span style="color:#fca5a5">${esc(dl.error)}</span>`;
+    else if(dl.sha256) detail=`<span style="color:#86efac">✓ Verified SHA-256:</span> <code>${esc(dl.sha256)}</code><br/>Saved: <code>${esc(dl.output_path)}</code> · Elapsed: ${dl.elapsed_secs.toFixed(2)} s · Avg: ${fmtRate(dl.avg_bps)}`;
+    $('dlDetail').innerHTML=detail;
+
+    // Proxy
+    $('httpAddrCode').textContent=d.proxy.http_addr||`127.0.0.1:${d.settings.http_proxy_port}`;
+    $('socksAddrCode').textContent=d.proxy.socks5_addr||`127.0.0.1:${d.settings.socks5_proxy_port}`;
+    $('proxyConnSummary').textContent=`${d.proxy.active_connections} active · ${d.proxy.total_connections} total · ${d.proxy.total_failovers} failovers`;
+    $('proxyTableBody').innerHTML=d.proxy.per_adapter.length?d.proxy.per_adapter.map(p=>
+      `<tr><td>${esc(p.alias)}</td><td>${esc(p.ipv4)}</td><td>${p.connections}</td><td>${fmtMiB(p.rx_bytes)}</td><td>${fmtMiB(p.tx_bytes)}</td><td>${p.failovers}</td></tr>`
+    ).join(''):'<tr><td colspan="6" style="color:var(--muted)">No proxy traffic yet.</td></tr>';
+
+    if(!settingsLoaded){
+      $('setAuto').checked=d.settings.auto_select_adapters;
+      $('setHedge').checked=d.settings.enable_hedging;
+      $('setGate').checked=d.settings.enable_asymmetry_gating;
+      $('setSha').checked=d.settings.verify_sha256;
+      $('setChunk').value=d.settings.chunk_size_mb;
+      $('setWorkers').value=d.settings.workers_per_adapter;
+      $('setHttpPort').value=d.settings.http_proxy_port;
+      $('setSocksPort').value=d.settings.socks5_proxy_port;
+      $('setDlDir').value=d.settings.download_dir;
+      $('dlDir').value=d.settings.download_dir;
+      $('setRelay').value=d.settings.relay_endpoint;
+      settingsLoaded=true;
+    }
+
+    $('logBox').innerHTML=d.logs.map(l=>`<div class="log-${l.level}">[${new Date(l.timestamp_secs*1000).toLocaleTimeString()}] [${l.level}] [${esc(l.source)}] ${esc(l.message)}</div>`).join('');
+  }catch(e){
+    $('engineBadge').className='badge offline';
+    $('engineBadge').innerHTML='<span class="dot"></span>Disconnected';
+  }
+}
+
+async function toggleProxy(){
+  try{
+    const r=await api('/api/proxy/toggle',{method:'POST'});
+    toast(r.running?'Load balancer started':'Load balancer stopped');
+    poll();
+  }catch(e){toast('Proxy error: '+e.message);}
+}
+$('toggleProxyBtn').onclick=toggleProxy;
+$('proxyTabToggleBtn').onclick=toggleProxy;
+$('refreshBtn').onclick=async()=>{await api('/api/adapters/refresh',{method:'POST'});toast('Adapters refreshed');poll();};
+window.toggleAdapter=async(ip,enabled)=>{
+  await api('/api/adapters/toggle',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip,enabled})});
+  settingsLoaded=false;
+  toast(enabled?`Enabled ${ip}`:`Paused ${ip}`);
+  poll();
+};
+$('startDlBtn').onclick=async()=>{
+  const url=$('dlUrl').value.trim(), name=$('dlName').value.trim(), dir=$('dlDir').value.trim();
+  if(!url){toast('Enter a download URL first');return;}
+  try{
+    await api('/api/download/start',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({url,filename:name,dir})});
+    toast('Download started'); poll();
+  }catch(e){toast('Start failed: '+e.message);}
+};
+$('cancelDlBtn').onclick=async()=>{await api('/api/download/cancel',{method:'POST'});toast('Cancelling download…');};
+$('openFolderBtn').onclick=async()=>{await api('/api/open-folder',{method:'POST'});};
+$('clearLogsBtn').onclick=async()=>{await api('/api/logs/clear',{method:'POST'});poll();};
+$('saveSettingsBtn').onclick=async()=>{
+  const payload={
+    auto_select_adapters:$('setAuto').checked,
+    enable_hedging:$('setHedge').checked,
+    enable_asymmetry_gating:$('setGate').checked,
+    verify_sha256:$('setSha').checked,
+    chunk_size_mb:Number($('setChunk').value)||4,
+    workers_per_adapter:Number($('setWorkers').value)||2,
+    http_proxy_port:Number($('setHttpPort').value)||8899,
+    socks5_proxy_port:Number($('setSocksPort').value)||1080,
+    download_dir:$('setDlDir').value.trim(),
+    relay_endpoint:$('setRelay').value.trim()
+  };
+  await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+  settingsLoaded=false;
+  toast('Settings saved'); poll();
+};
+
+poll();
+setInterval(poll,1000);
+</script>
+</body>
+</html>

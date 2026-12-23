@@ -10,6 +10,8 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum CliCommand {
     Help,
+    Gui { port: u16, open_window: bool },
+    Proxy { http_port: u16, socks5_port: u16 },
     Adapters,
     Download(DownloadConfig),
     Benchmark(BenchmarkConfig),
@@ -17,10 +19,64 @@ pub enum CliCommand {
 
 pub fn parse_args(args: &[String]) -> LoomResult<CliCommand> {
     if args.len() < 2 {
-        return Ok(CliCommand::Help);
+        // Double-clicking temporal-loom.exe launches the desktop UI automatically.
+        return Ok(CliCommand::Gui {
+            port: 47320,
+            open_window: true,
+        });
     }
     match args[1].as_str() {
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
+        "gui" | "ui" | "app" => {
+            let mut port = 47320u16;
+            let mut open_window = true;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" => {
+                        let v = next_val(args, &mut i, "--port")?;
+                        port = v
+                            .parse()
+                            .map_err(|_| LoomError::Config(format!("Invalid --port: {v}")))?;
+                    }
+                    "--no-open" => open_window = false,
+                    other => {
+                        return Err(LoomError::Config(format!("Unknown gui option: {other}")));
+                    }
+                }
+                i += 1;
+            }
+            Ok(CliCommand::Gui { port, open_window })
+        }
+        "proxy" => {
+            let mut http_port = 8899u16;
+            let mut socks5_port = 1080u16;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--http-port" => {
+                        let v = next_val(args, &mut i, "--http-port")?;
+                        http_port = v
+                            .parse()
+                            .map_err(|_| LoomError::Config(format!("Invalid --http-port: {v}")))?;
+                    }
+                    "--socks5-port" => {
+                        let v = next_val(args, &mut i, "--socks5-port")?;
+                        socks5_port = v.parse().map_err(|_| {
+                            LoomError::Config(format!("Invalid --socks5-port: {v}"))
+                        })?;
+                    }
+                    other => {
+                        return Err(LoomError::Config(format!("Unknown proxy option: {other}")));
+                    }
+                }
+                i += 1;
+            }
+            Ok(CliCommand::Proxy {
+                http_port,
+                socks5_port,
+            })
+        }
         "adapters" | "list-adapters" => Ok(CliCommand::Adapters),
         "bench" | "benchmark" => parse_benchmark_args(&args[2..]),
         "download" => parse_download_args(&args[2..]),
@@ -297,6 +353,9 @@ pub fn print_usage() {
     println!("{APP_NAME} v{VERSION} — Multi-WAN Download Accelerator & Benchmark");
     println!();
     println!("USAGE:");
+    println!("  temporal-loom                            Launch Windows desktop app UI");
+    println!("  temporal-loom gui [--port P] [--no-open] Launch desktop app UI");
+    println!("  temporal-loom proxy [--http-port P] [--socks5-port P]");
     println!("  temporal-loom <URL> <OUTPUT_FILE> [OPTIONS]");
     println!("  temporal-loom download <URL> <OUTPUT_FILE> [OPTIONS]");
     println!("  temporal-loom bench <URL> [BENCH_OPTIONS]");

@@ -78,6 +78,52 @@ fn main() -> ExitCode {
     let result: LoomResult<()> = runtime.block_on(async move {
         match command {
             CliCommand::Help => Ok(()),
+            CliCommand::Gui { port, open_window } => {
+                temporal_loom::gui::run_desktop_app(port, open_window, cancel_rx).await
+            }
+            CliCommand::Proxy {
+                http_port,
+                socks5_port,
+            } => {
+                let logs = temporal_loom::logs::LogBuffer::new();
+                let proxy =
+                    temporal_loom::proxy::MultiWanProxy::new(Duration::from_secs(8), logs.clone());
+                let adapters = discover_adapters();
+                let checks = check_connectivity_all(&adapters, Duration::from_secs(5)).await;
+                let choices: Vec<temporal_loom::proxy::ProxyAdapterChoice> = checks
+                    .into_iter()
+                    .filter(|c| c.online)
+                    .map(|c| {
+                        println!(
+                            "  [ONLINE] {} (egress {})",
+                            c.adapter.display_name(),
+                            c.egress_ip.as_deref().unwrap_or("unknown")
+                        );
+                        temporal_loom::proxy::ProxyAdapterChoice {
+                            adapter: c.adapter,
+                            weight: 1,
+                        }
+                    })
+                    .collect();
+                if choices.is_empty() {
+                    return Err(temporal_loom::error::LoomError::NoAdapters(
+                        "No online adapters available for proxy.".into(),
+                    ));
+                }
+                proxy.update_adapters(choices);
+                let http_addr = format!("127.0.0.1:{http_port}").parse().unwrap();
+                let socks_addr = format!("127.0.0.1:{socks5_port}").parse().unwrap();
+                println!("Multi-WAN HTTP/CONNECT proxy: http://{http_addr}");
+                println!("Multi-WAN SOCKS5 proxy:       socks5://{socks_addr}");
+                println!("Press Ctrl-C to stop.");
+                let p2 = proxy.clone();
+                let rx2 = cancel_rx.clone();
+                let h1 = tokio::spawn(async move { proxy.run_http_proxy(http_addr, cancel_rx).await });
+                let h2 = tokio::spawn(async move { p2.run_socks5_proxy(socks_addr, rx2).await });
+                let _ = h1.await;
+                let _ = h2.await;
+                Ok(())
+            }
             CliCommand::Adapters => {
                 println!("{APP_NAME} v{VERSION} — Detected Network Adapters");
                 let adapters = discover_adapters();

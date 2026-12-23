@@ -1,9 +1,117 @@
 use crate::net::binding::build_bound_client;
 use crate::net::discovery::NetworkAdapter;
+use crate::net::win_bind::connect_tcp_pinned;
 use reqwest::header::ACCEPT_ENCODING;
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::process::Command;
 use std::time::{Duration, Instant};
+
+const PROBE_TARGETS: [SocketAddr; 2] = [
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1)), 443),
+    SocketAddr::new(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8)), 443),
+];
+const PROBE_WINDOW: usize = 10;
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct AdapterIoBytes {
+    pub rx_bytes: u64,
+    pub tx_bytes: u64,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StabilityMetrics {
+    pub samples: usize,
+    pub rtt_ms: Option<f64>,
+    pub jitter_ms: Option<f64>,
+    pub packet_loss_pct: f64,
+    pub stability_score: u8,
+    pub status: &'static str,
+}
+
+/// Rolling probe history per adapter tracking TCP connect RTT, jitter, loss %, and stability.
+#[derive(Debug, Clone, Default)]
+pub struct ProbeHistory {
+    /// `Some(rtt_ms)` for success, `None` for timeout/failure.
+    samples: VecDeque<Option<f64>>,
+}
+
+impl ProbeHistory {
+    pub fn record(&mut self, rtt_ms: Option<f64>) {
+        if self.samples.len() >= PROBE_WINDOW {
+            self.samples.pop_front();
+        }
+        self.samples.push_back(rtt_ms);
+    }
+
+    pub fn metrics(&self) -> StabilityMetrics {
+        if self.samples.is_empty() {
+            return StabilityMetrics {
+                status: "Checking",
+                ..Default::default()
+            };
+        }
+        let total = self.samples.len();
+        let ok: Vec<f64> = self.samples.iter().filter_map(|&v| v).collect();
+        let lost = total - ok.len();
+        let loss_pct = (lost as f64 * 100.0) / total as f64;
+        if ok.is_empty() {
+            return StabilityMetrics {
+                samples: total,
+                rtt_ms: None,
+                jitter_ms: None,
+                packet_loss_pct: 100.0,
+                stability_score: 0,
+                status: "Offline",
+            };
+        }
+        let avg_rtt = ok.iter().sum::<f64>() / ok.len() as f64;
+        let jitter = if ok.len() >= 2 {
+            let mut sum_diff = 0.0;
+            for w in ok.windows(2) {
+                sum_diff += (w[1] - w[0]).abs();
+            }
+            Some(sum_diff / (ok.len() - 1) as f64)
+        } else {
+            Some(0.0)
+        };
+        let jitter_penalty = jitter.unwrap_or(0.0).min(150.0) * 0.25;
+        let rtt_penalty = (avg_rtt - 50.0).max(0.0).min(400.0) * 0.05;
+        let loss_penalty = loss_pct * 0.9;
+        let score = (100.0 - jitter_penalty - rtt_penalty - loss_penalty)
+            .clamp(0.0, 100.0)
+            .round() as u8;
+        let status = if loss_pct >= 50.0 || score < 40 {
+            "Degraded"
+        } else if loss_pct >= 15.0 || score < 70 {
+            "Fair"
+        } else {
+            "Healthy"
+        };
+        StabilityMetrics {
+            samples: total,
+            rtt_ms: Some(avg_rtt),
+            jitter_ms: jitter,
+            packet_loss_pct: loss_pct,
+            stability_score: score,
+            status,
+        }
+    }
+}
+
+/// Performs a user-space TCP connect latency probe pinned via Windows `IP_UNICAST_IF`.
+pub async fn measure_tcp_rtt_pinned(adapter: &NetworkAdapter, timeout: Duration) -> Option<f64> {
+    for target in PROBE_TARGETS {
+        let started = Instant::now();
+        if connect_tcp_pinned(target, adapter.ipv4, adapter.if_index, timeout)
+            .await
+            .is_ok()
+        {
+            return Some(started.elapsed().as_secs_f64() * 1000.0);
+        }
+    }
+    None
+}
 
 const CONNECTIVITY_TRACE_URL: &str = "https://www.cloudflare.com/cdn-cgi/trace";
 const CONNECTIVITY_FALLBACK_URL: &str = "https://connectivitycheck.gstatic.com/generate_204";
@@ -155,15 +263,15 @@ pub fn detect_duplicate_egress(
     warnings
 }
 
-/// Captures OS-level ReceivedBytes per adapter alias on Windows via `Get-NetAdapterStatistics`.
-pub fn snapshot_adapter_rx_bytes() -> HashMap<String, u64> {
+/// Captures OS-level ReceivedBytes and SentBytes per adapter alias on Windows.
+pub fn snapshot_adapter_io_counters() -> HashMap<String, AdapterIoBytes> {
     if !cfg!(windows) {
         return HashMap::new();
     }
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 Get-NetAdapterStatistics | ForEach-Object {
-    Write-Output "$($_.Name)|$($_.ReceivedBytes)"
+    Write-Output "$($_.Name)|$($_.ReceivedBytes)|$($_.SentBytes)"
 }
 "#;
     let output = match Command::new("powershell")
@@ -175,11 +283,29 @@ Get-NetAdapterStatistics | ForEach-Object {
     };
     let mut map = HashMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
-        if let Some((name, val)) = line.trim().split_once('|') {
-            if let Ok(bytes) = val.trim().parse::<u64>() {
-                map.insert(name.trim().to_string(), bytes);
+        let parts: Vec<&str> = line.trim().split('|').collect();
+        if parts.len() >= 3 {
+            if let (Ok(rx), Ok(tx)) = (
+                parts[1].trim().parse::<u64>(),
+                parts[2].trim().parse::<u64>(),
+            ) {
+                map.insert(
+                    parts[0].trim().to_string(),
+                    AdapterIoBytes {
+                        rx_bytes: rx,
+                        tx_bytes: tx,
+                    },
+                );
             }
         }
     }
     map
+}
+
+/// Captures OS-level ReceivedBytes per adapter alias on Windows via `Get-NetAdapterStatistics`.
+pub fn snapshot_adapter_rx_bytes() -> HashMap<String, u64> {
+    snapshot_adapter_io_counters()
+        .into_iter()
+        .map(|(k, v)| (k, v.rx_bytes))
+        .collect()
 }
