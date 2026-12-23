@@ -28,6 +28,8 @@ pub struct DownloadConfig {
     pub adaptive_allocation: bool,
     pub adaptive_workers: bool,
     pub enable_hedging: bool,
+    pub enable_asymmetry_gating: bool,
+    pub resume_if_possible: bool,
     pub adapter_filter: Vec<IpAddr>,
     /// Optional per-adapter transfer caps expressed as (IP, max_bytes).
     pub adapter_quotas: Vec<(IpAddr, u64)>,
@@ -53,6 +55,8 @@ impl DownloadConfig {
             adaptive_allocation: true,
             adaptive_workers: true,
             enable_hedging: true,
+            enable_asymmetry_gating: true,
+            resume_if_possible: false,
             adapter_filter: Vec::new(),
             adapter_quotas: Vec::new(),
             max_bytes: None,

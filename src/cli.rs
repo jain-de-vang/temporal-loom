@@ -96,6 +96,8 @@ fn parse_download_args(args: &[String]) -> LoomResult<CliCommand> {
     let mut adaptive_allocation = true;
     let mut adaptive_workers = true;
     let mut enable_hedging = true;
+    let mut enable_asymmetry_gating = true;
+    let mut resume_if_possible = false;
     let mut adapter_filter = Vec::new();
     let mut adapter_quotas = Vec::new();
     let mut max_bytes = None;
@@ -160,6 +162,8 @@ fn parse_download_args(args: &[String]) -> LoomResult<CliCommand> {
             }
             "--no-adaptive-workers" => adaptive_workers = false,
             "--no-hedging" => enable_hedging = false,
+            "--no-asymmetry-gating" => enable_asymmetry_gating = false,
+            "--resume" => resume_if_possible = true,
             "--no-sha256" => verify_sha256 = false,
             "--keep-partial" => keep_partial_on_cancel = true,
             "--quiet" => quiet = true,
@@ -220,6 +224,8 @@ fn parse_download_args(args: &[String]) -> LoomResult<CliCommand> {
     cfg.adaptive_allocation = adaptive_allocation;
     cfg.adaptive_workers = adaptive_workers;
     cfg.enable_hedging = enable_hedging;
+    cfg.enable_asymmetry_gating = enable_asymmetry_gating;
+    cfg.resume_if_possible = resume_if_possible;
     cfg.adapter_filter = adapter_filter;
     cfg.adapter_quotas = adapter_quotas;
     cfg.max_bytes = max_bytes;
@@ -373,6 +379,8 @@ pub fn print_usage() {
     println!("  --static-split          Disable adaptive work-stealing & worker scaling");
     println!("  --no-adaptive-workers   Keep fixed worker count on every adapter");
     println!("  --no-hedging            Disable tail-chunk hedging across idle adapters");
+    println!("  --no-asymmetry-gating   Allow ultra-slow peers (<10%) to pull chunks");
+    println!("  --resume                Safely resume from matching .tlpart + .tlmeta");
     println!("  --no-sha256             Skip final SHA-256 hash computation");
     println!("  --keep-partial          Keep .tlpart file on Ctrl-C cancellation");
     println!("  --ip <IPV4>             Use only specified local adapter IP (repeatable)");

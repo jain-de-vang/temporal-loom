@@ -4,7 +4,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::Duration;
-use temporal_loom::bench::{BenchmarkModeSummary, serialize_summaries_json};
+use temporal_loom::bench::{
+    BenchmarkAdapterTrial, BenchmarkModeSummary, BenchmarkTrialRecord, serialize_summaries_json,
+};
 use temporal_loom::cli::{CliCommand, parse_args};
 use temporal_loom::config::DownloadConfig;
 use temporal_loom::engine::{ChunkScheduler, NextWork, NoopSink, run_download_with_adapters};
@@ -331,14 +333,44 @@ fn unit_duplicate_egress_warning_and_json_export() {
             total_retries: 0,
             total_failures: 0,
             total_hedges_won: 1,
+            aggregation_verified_trials: 3,
             file_size: 104_857_600,
             sha256: "abc123".into(),
             hash_consistent: true,
             per_adapter_median_mib: vec![("Ethernet 2".into(), 75.0), ("Wi-Fi".into(), 25.0)],
+            trials: vec![BenchmarkTrialRecord {
+                mode_label: "Combined adaptive (w=2)".into(),
+                trial_index: 1,
+                elapsed_secs: 20.09,
+                avg_mbytes_per_sec: 4.98,
+                avg_mbps: 41.75,
+                sim_util_pct: 54.6,
+                retries: 0,
+                failures: 0,
+                hedges_won: 1,
+                file_size: 104_857_600,
+                sha256: "abc123".into(),
+                aggregation_verified: true,
+                adapters: vec![BenchmarkAdapterTrial {
+                    alias: "Ethernet 2".into(),
+                    ipv4: "10.193.238.192".into(),
+                    egress_ip: Some("152.56.178.173".into()),
+                    colo: Some("BOM".into()),
+                    app_bytes: 78_643_200,
+                    os_rx_delta_bytes: Some(80_000_000),
+                    share_pct: 75.0,
+                    chunks_completed: 10,
+                    hedges_won: 1,
+                    retries: 0,
+                    failures: 0,
+                }],
+            }],
         }],
     );
     assert!(json.contains("\"median_secs\": 20.0900"));
     assert!(json.contains("\"hash_consistent\": true"));
+    assert!(json.contains("\"aggregation_verified\": true"));
+    assert!(json.contains("\"os_rx_delta_bytes\": 80000000"));
 }
 
 #[test]
@@ -904,10 +936,12 @@ fn proxy_http_connect_and_socks5_with_automatic_failover() {
         proxy.update_adapters(vec![
             ProxyAdapterChoice {
                 adapter: dead,
+                egress_ip: None,
                 weight: 1,
             },
             ProxyAdapterChoice {
                 adapter: loopback_adapter("Healthy"),
+                egress_ip: Some("127.0.0.1".into()),
                 weight: 1,
             },
         ]);
@@ -980,4 +1014,116 @@ fn gui_state_json_has_expected_sections() {
     assert!(json.contains("\"proxy\":{"));
     assert!(json.contains("\"settings\":{"));
     assert!(json.contains("\"logs\":["));
+    assert!(json.contains("\"recent_flows\":["));
+}
+
+#[test]
+fn effective_bps_penalizes_high_latency_loss_and_failures() {
+    let sm = SpeedMonitor::new(2);
+    sm.seed_ewma(0, 4.0 * 1_048_576.0);
+    sm.seed_ewma(1, 4.0 * 1_048_576.0);
+    sm.seed_health(0, Some(30.0), 0.0);
+    sm.seed_health(1, Some(900.0), 30.0);
+    sm.record_failure(1, false);
+    assert!(sm.effective_bps(0) > sm.effective_bps(1) * 1.5);
+}
+
+#[test]
+fn safe_resume_manifest_round_trip_and_validator_guard() {
+    use temporal_loom::http::RemoteFileInfo;
+    use temporal_loom::storage::ResumeManifest;
+
+    let out = temp_output("resume_manifest");
+    let manifest = ResumeManifest {
+        url: "https://example.com/big.bin".into(),
+        total_size: 1024,
+        download_size: 1024,
+        etag: Some("\"v1\"".into()),
+        last_modified: Some("Tue, 22 Dec 2026 00:00:00 GMT".into()),
+        chunk_size: 512,
+        completed_ranges: vec![(0, 511)],
+    };
+    manifest.save(&out).unwrap();
+    let loaded = ResumeManifest::load(&out).expect("load saved manifest");
+    assert_eq!(loaded, manifest);
+
+    let matching = RemoteFileInfo {
+        final_url: manifest.url.clone(),
+        size: 1024,
+        total_size: 1024,
+        etag: Some("\"v1\"".into()),
+        last_modified: manifest.last_modified.clone(),
+        if_range: Some("\"v1\"".into()),
+        probed_via: None,
+    };
+    assert!(loaded.can_safely_resume(&matching, 1024).is_ok());
+
+    let mut changed = matching.clone();
+    changed.etag = Some("\"v2\"".into());
+    assert!(loaded.can_safely_resume(&changed, 1024).is_err());
+
+    ResumeManifest::remove(&out);
+    assert!(ResumeManifest::load(&out).is_none());
+}
+
+#[test]
+fn integration_resume_completes_only_missing_chunks_and_verifies_sha256() {
+    use temporal_loom::storage::ResumeManifest;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let data = synthetic_payload(256 * 1024);
+        let expected_hash = sha256_hex(&data);
+        let behavior = ServerBehavior::default();
+        let req_cnt = Arc::clone(&behavior.request_counter);
+        let (url, srv) = spawn_test_server(data.clone(), behavior).await;
+        let out = temp_output("resume_e2e");
+
+        // Pre-populate first 2 chunks (0..131072) into `.tlpart` and record manifest.
+        let writer = ManagedOffsetWriter::create(&out, data.len() as u64, true).unwrap();
+        writer
+            .handle()
+            .write_all_at(0, &data[..128 * 1024])
+            .unwrap();
+        drop(writer);
+        let manifest = ResumeManifest {
+            url: url.clone(),
+            total_size: data.len() as u64,
+            download_size: data.len() as u64,
+            etag: Some("\"v1-stable\"".into()),
+            last_modified: None,
+            chunk_size: 64 * 1024,
+            completed_ranges: vec![(0, 65535), (65536, 131071)],
+        };
+        manifest.save(&out).unwrap();
+
+        let mut cfg = DownloadConfig::new(url, out.to_string_lossy().into());
+        cfg.chunk_size = 64 * 1024;
+        cfg.workers_per_adapter = 2;
+        cfg.resume_if_possible = true;
+        cfg.quiet = true;
+        cfg.speed_probe = false;
+        let (_tx, rx) = watch::channel(false);
+        let sink: Arc<dyn temporal_loom::engine::EventSink> = Arc::new(NoopSink);
+        let rep = run_download_with_adapters(
+            &cfg,
+            vec![(loopback_adapter("A"), None, None)],
+            None,
+            rx,
+            false,
+            sink,
+        )
+        .await
+        .expect("resume finishes remaining chunks");
+
+        assert_eq!(rep.sha256.as_deref(), Some(expected_hash.as_str()));
+        // Probe (1) + only 2 missing chunks (2..3) = 3 requests total!
+        assert_eq!(req_cnt.load(Ordering::SeqCst), 3);
+        assert!(ResumeManifest::load(&out).is_none());
+        let _ = std::fs::remove_file(&out);
+        srv.abort();
+    });
 }

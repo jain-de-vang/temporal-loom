@@ -8,7 +8,7 @@ use crate::net::{
     detect_duplicate_egress, discover_adapters, filter_adapters, probe_speeds_concurrent,
     snapshot_adapter_rx_bytes,
 };
-use crate::storage::ManagedOffsetWriter;
+use crate::storage::{ManagedOffsetWriter, ResumeManifest, part_path_for};
 use std::collections::HashMap;
 use std::io::Write;
 use std::sync::Arc;
@@ -282,13 +282,63 @@ pub async fn run_download_with_adapters(
         HashMap::new()
     };
 
-    let writer =
-        ManagedOffsetWriter::create(&cfg.output_path, remote.size, cfg.keep_partial_on_cancel)?;
+    // Check for a safe resumable partial download when enabled.
+    let mut pre_completed: Vec<(u64, u64)> = Vec::new();
+    let mut resumed_bytes = 0u64;
+    let mut effective_chunk_size = cfg.chunk_size;
+    let writer = if cfg.resume_if_possible {
+        let part_path = part_path_for(&cfg.output_path);
+        match (
+            ResumeManifest::load(&cfg.output_path),
+            std::fs::metadata(&part_path).ok(),
+        ) {
+            (Some(manifest), Some(meta)) => match manifest.can_safely_resume(&remote, meta.len()) {
+                Ok(()) => {
+                    effective_chunk_size = manifest.chunk_size;
+                    pre_completed = manifest.completed_ranges;
+                    resumed_bytes = pre_completed
+                        .iter()
+                        .map(|(s, e)| e.saturating_sub(*s) + 1)
+                        .sum();
+                    if !cfg.quiet {
+                        println!(
+                            "  Resuming safely: {} completed chunk(s) ({:.2} MiB) verified via ETag/Last-Modified",
+                            pre_completed.len(),
+                            resumed_bytes as f64 / 1_048_576.0
+                        );
+                    }
+                    ManagedOffsetWriter::open_existing(
+                        &cfg.output_path,
+                        remote.size,
+                        cfg.keep_partial_on_cancel,
+                    )?
+                }
+                Err(reason) => {
+                    sink.on_event(EngineEvent::Warning(format!(
+                        "Cannot safely resume ({reason}); restarting fresh download."
+                    )));
+                    ResumeManifest::remove(&cfg.output_path);
+                    ManagedOffsetWriter::create(
+                        &cfg.output_path,
+                        remote.size,
+                        cfg.keep_partial_on_cancel,
+                    )?
+                }
+            },
+            _ => ManagedOffsetWriter::create(
+                &cfg.output_path,
+                remote.size,
+                cfg.keep_partial_on_cancel,
+            )?,
+        }
+    } else {
+        ManagedOffsetWriter::create(&cfg.output_path, remote.size, cfg.keep_partial_on_cancel)?
+    };
     let write_handle = writer.handle();
 
-    let scheduler = ChunkScheduler::new(
+    let scheduler = ChunkScheduler::new_with_options(
         remote.size,
-        cfg.chunk_size,
+        effective_chunk_size,
         clients.len(),
         Arc::clone(&speed),
         cfg.max_chunk_retries,
@@ -296,6 +346,8 @@ pub async fn run_download_with_adapters(
         cfg.adaptive_allocation,
         cfg.adaptive_workers,
         cfg.enable_hedging,
+        cfg.enable_asymmetry_gating,
+        &pre_completed,
     );
     let total_chunks = scheduler.chunk_count();
 
@@ -337,7 +389,7 @@ pub async fn run_download_with_adapters(
             ticks += 1;
             if ticks % 3 == 0 {
                 prog_sink.on_event(EngineEvent::Progress {
-                    downloaded_bytes: prog_speed.total_bytes().min(total_size),
+                    downloaded_bytes: (prog_speed.total_bytes() + resumed_bytes).min(total_size),
                     total_bytes: total_size,
                     instant_bps,
                     simultaneous_pct: prog_speed.simultaneous_utilization_pct(),
@@ -394,9 +446,21 @@ pub async fn run_download_with_adapters(
     cancel_bridge.abort();
 
     if *cancel_rx.borrow() {
-        drop(write_handle);
-        if !cfg.keep_partial_on_cancel {
+        if cfg.keep_partial_on_cancel {
+            let manifest = ResumeManifest {
+                url: cfg.url.clone(),
+                total_size: remote_arc.total_size,
+                download_size: remote_arc.size,
+                etag: remote_arc.etag.clone(),
+                last_modified: remote_arc.last_modified.clone(),
+                chunk_size: effective_chunk_size,
+                completed_ranges: scheduler.completed_ranges(),
+            };
+            let _ = manifest.save(&cfg.output_path);
+        } else {
+            drop(write_handle);
             writer.cleanup();
+            ResumeManifest::remove(&cfg.output_path);
         }
         return Err(LoomError::Cancelled);
     }
@@ -404,6 +468,7 @@ pub async fn run_download_with_adapters(
     if let Some(fatal) = scheduler.take_fatal_error() {
         drop(write_handle);
         writer.cleanup();
+        ResumeManifest::remove(&cfg.output_path);
         return Err(fatal);
     }
 
@@ -416,6 +481,7 @@ pub async fn run_download_with_adapters(
     if let Err(err) = scheduler.verify_full_coverage(remote_arc.size) {
         drop(write_handle);
         writer.cleanup();
+        ResumeManifest::remove(&cfg.output_path);
         return Err(err);
     }
 
@@ -424,12 +490,14 @@ pub async fn run_download_with_adapters(
         Err(err) => {
             drop(write_handle);
             writer.cleanup();
+            ResumeManifest::remove(&cfg.output_path);
             return Err(err);
         }
     };
 
     drop(write_handle);
     let actual_size = writer.finalize()?;
+    ResumeManifest::remove(&cfg.output_path);
 
     let snapshots = speed.snapshots(elapsed_secs);
     let total_app_bytes: u64 = snapshots.iter().map(|s| s.bytes_transferred).sum();

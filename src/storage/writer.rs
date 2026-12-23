@@ -24,6 +24,31 @@ pub struct ManagedOffsetWriter {
 }
 
 impl ManagedOffsetWriter {
+    /// Opens an existing `<output>.tlpart` file when safely resuming an interrupted download.
+    pub fn open_existing(
+        output_path: impl AsRef<Path>,
+        expected_size: u64,
+        keep_on_drop: bool,
+    ) -> LoomResult<Self> {
+        let output_path = output_path.as_ref().to_path_buf();
+        let part_path = crate::storage::resume::part_path_for(&output_path);
+        let file = OpenOptions::new().read(true).write(true).open(&part_path)?;
+        let len = file.metadata()?.len();
+        if len != expected_size {
+            return Err(LoomError::Integrity(format!(
+                "Cannot resume: partial file length {len} != expected {expected_size}"
+            )));
+        }
+        Ok(Self {
+            file: Some(Arc::new(file)),
+            part_path,
+            output_path,
+            expected_size,
+            finalized: false,
+            keep_on_drop,
+        })
+    }
+
     pub fn create(
         output_path: impl AsRef<Path>,
         expected_size: u64,

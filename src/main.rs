@@ -101,6 +101,7 @@ fn main() -> ExitCode {
                         );
                         temporal_loom::proxy::ProxyAdapterChoice {
                             adapter: c.adapter,
+                            egress_ip: c.egress_ip,
                             weight: 1,
                         }
                     })

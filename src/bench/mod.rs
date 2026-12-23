@@ -13,6 +13,39 @@ use std::time::Duration;
 use tokio::sync::watch;
 
 #[derive(Debug, Clone)]
+pub struct BenchmarkAdapterTrial {
+    pub alias: String,
+    pub ipv4: String,
+    pub egress_ip: Option<String>,
+    pub colo: Option<String>,
+    pub app_bytes: u64,
+    pub os_rx_delta_bytes: Option<u64>,
+    pub share_pct: f64,
+    pub chunks_completed: u64,
+    pub hedges_won: u64,
+    pub retries: u64,
+    pub failures: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct BenchmarkTrialRecord {
+    pub mode_label: String,
+    pub trial_index: usize,
+    pub elapsed_secs: f64,
+    pub avg_mbytes_per_sec: f64,
+    pub avg_mbps: f64,
+    pub sim_util_pct: f64,
+    pub retries: u64,
+    pub failures: u64,
+    pub hedges_won: u64,
+    pub file_size: u64,
+    pub sha256: String,
+    /// True strictly when >= 2 adapters transferred > 0 bytes during this trial.
+    pub aggregation_verified: bool,
+    pub adapters: Vec<BenchmarkAdapterTrial>,
+}
+
+#[derive(Debug, Clone)]
 pub struct BenchmarkModeSummary {
     pub label: String,
     pub trials_ok: usize,
@@ -25,10 +58,12 @@ pub struct BenchmarkModeSummary {
     pub total_retries: u64,
     pub total_failures: u64,
     pub total_hedges_won: u64,
+    pub aggregation_verified_trials: usize,
     pub file_size: u64,
     pub sha256: String,
     pub hash_consistent: bool,
     pub per_adapter_median_mib: Vec<(String, f64)>,
+    pub trials: Vec<BenchmarkTrialRecord>,
 }
 
 #[derive(Debug, Clone)]
@@ -247,6 +282,50 @@ pub async fn run_benchmark(
             .iter()
             .all(|r| r.sha256.as_deref() == reference_sha256.as_deref());
 
+        let trial_records: Vec<BenchmarkTrialRecord> = trial_reports
+            .iter()
+            .enumerate()
+            .map(|(t_idx, r)| {
+                let active_adapters = r.adapters.iter().filter(|a| a.app_bytes > 0).count();
+                let aggregation_verified = active_adapters >= 2;
+                BenchmarkTrialRecord {
+                    mode_label: case.label.clone(),
+                    trial_index: t_idx + 1,
+                    elapsed_secs: r.elapsed_secs,
+                    avg_mbytes_per_sec: r.avg_mbytes_per_sec,
+                    avg_mbps: r.avg_mbps,
+                    sim_util_pct: r.simultaneous_utilization_pct,
+                    retries: r.total_retries,
+                    failures: r.total_failures,
+                    hedges_won: r.total_hedges_won,
+                    file_size: r.file_size,
+                    sha256: r.sha256.clone().unwrap_or_default(),
+                    aggregation_verified,
+                    adapters: r
+                        .adapters
+                        .iter()
+                        .map(|a| BenchmarkAdapterTrial {
+                            alias: a.alias.clone(),
+                            ipv4: a.ipv4.clone(),
+                            egress_ip: a.egress_ip.clone(),
+                            colo: a.colo.clone(),
+                            app_bytes: a.app_bytes,
+                            os_rx_delta_bytes: a.os_rx_delta_bytes,
+                            share_pct: a.share_pct,
+                            chunks_completed: a.chunks_completed,
+                            hedges_won: a.hedges_won,
+                            retries: a.retries,
+                            failures: a.failures,
+                        })
+                        .collect(),
+                }
+            })
+            .collect();
+        let aggregation_verified_trials = trial_records
+            .iter()
+            .filter(|t| t.aggregation_verified)
+            .count();
+
         let mut per_adapter_median_mib = Vec::new();
         for (idx, (adapter, _, _)) in case.adapters.iter().enumerate() {
             let mut mib_vals: Vec<f64> = trial_reports
@@ -269,10 +348,12 @@ pub async fn run_benchmark(
             total_retries,
             total_failures,
             total_hedges_won,
+            aggregation_verified_trials,
             file_size,
             sha256,
             hash_consistent,
             per_adapter_median_mib,
+            trials: trial_records,
         });
     }
 
@@ -319,7 +400,19 @@ fn print_summary_table(summaries: &[BenchmarkModeSummary]) {
                 .iter()
                 .map(|(name, mib)| format!("{name}: {mib:.2} MiB"))
                 .collect();
-            println!("    Per-adapter median: {}", parts.join(" | "));
+            let agg_tag = if s.aggregation_verified_trials > 0 {
+                format!(
+                    "multi-WAN verified {}/{} trials",
+                    s.aggregation_verified_trials, s.trials_ok
+                )
+            } else {
+                "single-link only (not aggregated)".to_string()
+            };
+            println!(
+                "    Per-adapter median: {} | {}",
+                parts.join(" | "),
+                agg_tag
+            );
         }
     }
     if let Some(first) = summaries.first() {
@@ -385,6 +478,11 @@ pub fn serialize_summaries_json(
         let _ = writeln!(out, "      \"total_retries\": {},", s.total_retries);
         let _ = writeln!(out, "      \"total_failures\": {},", s.total_failures);
         let _ = writeln!(out, "      \"total_hedges_won\": {},", s.total_hedges_won);
+        let _ = writeln!(
+            out,
+            "      \"aggregation_verified_trials\": {},",
+            s.aggregation_verified_trials
+        );
         let _ = writeln!(out, "      \"file_size\": {},", s.file_size);
         let _ = writeln!(out, "      \"sha256\": \"{}\",", json_escape(&s.sha256));
         let _ = writeln!(out, "      \"hash_consistent\": {},", s.hash_consistent);
@@ -395,7 +493,63 @@ pub fn serialize_summaries_json(
             }
             let _ = write!(out, "\"{}\": {:.2}", json_escape(name), mib);
         }
-        let _ = writeln!(out, "}}");
+        let _ = writeln!(out, "}},");
+        let _ = writeln!(out, "      \"trials\": [");
+        for (ti, t) in s.trials.iter().enumerate() {
+            let _ = write!(
+                out,
+                "        {{\"trial\": {}, \"elapsed_secs\": {:.4}, \"avg_mbytes_per_sec\": {:.4}, \"avg_mbps\": {:.4}, \"sim_util_pct\": {:.2}, \"retries\": {}, \"failures\": {}, \"hedges_won\": {}, \"file_size\": {}, \"sha256\": \"{}\", \"aggregation_verified\": {}, \"adapters\": [",
+                t.trial_index,
+                t.elapsed_secs,
+                t.avg_mbytes_per_sec,
+                t.avg_mbps,
+                t.sim_util_pct,
+                t.retries,
+                t.failures,
+                t.hedges_won,
+                t.file_size,
+                json_escape(&t.sha256),
+                t.aggregation_verified
+            );
+            for (ai, a) in t.adapters.iter().enumerate() {
+                if ai > 0 {
+                    let _ = write!(out, ", ");
+                }
+                let os_s = a
+                    .os_rx_delta_bytes
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".into());
+                let eg_s = a
+                    .egress_ip
+                    .as_deref()
+                    .map(|v| format!("\"{}\"", json_escape(v)))
+                    .unwrap_or_else(|| "null".into());
+                let co_s = a
+                    .colo
+                    .as_deref()
+                    .map(|v| format!("\"{}\"", json_escape(v)))
+                    .unwrap_or_else(|| "null".into());
+                let _ = write!(
+                    out,
+                    "{{\"alias\": \"{}\", \"ipv4\": \"{}\", \"egress_ip\": {eg_s}, \"colo\": {co_s}, \"app_bytes\": {}, \"os_rx_delta_bytes\": {os_s}, \"share_pct\": {:.2}, \"chunks\": {}, \"hedged\": {}, \"retries\": {}, \"failures\": {}}}",
+                    json_escape(&a.alias),
+                    json_escape(&a.ipv4),
+                    a.app_bytes,
+                    a.share_pct,
+                    a.chunks_completed,
+                    a.hedges_won,
+                    a.retries,
+                    a.failures
+                );
+            }
+            let _ = write!(out, "]}}");
+            if ti + 1 < s.trials.len() {
+                let _ = writeln!(out, ",");
+            } else {
+                let _ = writeln!(out);
+            }
+        }
+        let _ = writeln!(out, "      ]");
         if i + 1 < summaries.len() {
             let _ = writeln!(out, "    }},");
         } else {

@@ -37,6 +37,8 @@ struct AdapterRuntimeStats {
 struct AdapterDynamicState {
     ewma_bps: f64,
     peak_bps: f64,
+    rtt_ms: Option<f64>,
+    packet_loss_pct: f64,
     consecutive_failures: u32,
     cooldown_until: Option<Instant>,
     /// Server-requested HTTP 429/503 Retry-After backoff. Never cleared by an already-in-flight
@@ -72,6 +74,8 @@ impl SpeedMonitor {
                 dynamic: Mutex::new(AdapterDynamicState {
                     ewma_bps: 0.0,
                     peak_bps: 0.0,
+                    rtt_ms: None,
+                    packet_loss_pct: 0.0,
                     consecutive_failures: 0,
                     cooldown_until: None,
                     rate_limited_until: None,
@@ -206,6 +210,47 @@ impl SpeedMonitor {
         self.adapters
             .iter()
             .map(|a| a.bytes.load(Ordering::Relaxed))
+            .sum()
+    }
+
+    pub fn seed_health(&self, adapter_index: usize, rtt_ms: Option<f64>, packet_loss_pct: f64) {
+        if let Some(a) = self.adapters.get(adapter_index) {
+            if let Ok(mut d) = a.dynamic.lock() {
+                d.rtt_ms = rtt_ms;
+                d.packet_loss_pct = packet_loss_pct.clamp(0.0, 100.0);
+            }
+        }
+    }
+
+    /// Composite scheduling score combining measured EWMA throughput with latency,
+    /// packet loss, and consecutive failure penalties so unstable links get less work.
+    pub fn effective_bps(&self, adapter_index: usize) -> f64 {
+        let Some(a) = self.adapters.get(adapter_index) else {
+            return 0.0;
+        };
+        let Ok(d) = a.dynamic.lock() else {
+            return 0.0;
+        };
+        if d.ewma_bps <= 0.0 {
+            return 0.0;
+        }
+        let loss_factor = (1.0 - (d.packet_loss_pct / 100.0) * 0.7).clamp(0.2, 1.0);
+        let rtt_factor = match d.rtt_ms {
+            Some(rtt) if rtt > 300.0 => (1.0 - ((rtt - 300.0) / 1500.0) * 0.4).clamp(0.55, 1.0),
+            _ => 1.0,
+        };
+        let fail_factor = match d.consecutive_failures {
+            0 => 1.0,
+            1 => 0.75,
+            2 => 0.50,
+            _ => 0.25,
+        };
+        d.ewma_bps * loss_factor * rtt_factor * fail_factor
+    }
+
+    pub fn total_effective_bps(&self) -> f64 {
+        (0..self.adapters.len())
+            .map(|i| self.effective_bps(i))
             .sum()
     }
 

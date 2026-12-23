@@ -25,14 +25,16 @@ Welcome! You do **not** need programming or networking knowledge to use Temporal
 - Paste a **direct-download link** (for a server that supports byte-range downloads).
 - Optionally enter a filename and folder (defaults to your `Downloads` folder).
 - Click **Accelerate Download**.
-- Temporal Loom splits the file across healthy connections, automatically adapts when one connection is slower, retries errors, and verifies **SHA-256** integrity *before* saving the final file.
+- Temporal Loom splits the file across healthy connections, automatically adapts based on throughput/latency/loss, retries errors, and verifies **SHA-256** integrity *before* saving the final file.
+- **Resume safely:** Keep **Keep partial file when cancelling** checked; if you pause/cancel, Temporal Loom saves a `<file>.tlmeta` manifest and verifies `ETag`/`Last-Modified` and file size before resuming!
 
 ### Load Balancer Proxy
 - Click **Start Load Balancer** (or **Start Proxy**).
 - Runs two local proxies on your PC:
   - **HTTP / HTTPS:** `127.0.0.1:8899`
   - **SOCKS5:** `127.0.0.1:1080`
-- Any app or browser configured to use one of these proxies automatically spreads *separate connections* across your healthy internet connections and fails over if one drops!
+- Any app or browser configured to use one of these proxies automatically spreads *separate connections* across your healthy internet connections, cools down failing links for 5 seconds, and fails over automatically!
+- Watch the **Recent Proxied Connections** table to verify which WAN adapter and public egress IP carried each connection.
 
 ### Settings & Logs
 - Adjust chunk size, workers per connection, proxy ports, default download folder, hedging, slow-link gating, and SHA-256 verification.

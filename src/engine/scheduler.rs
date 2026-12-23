@@ -81,6 +81,7 @@ pub struct ChunkScheduler {
     adaptive_allocation: bool,
     adaptive_workers: bool,
     enable_hedging: bool,
+    enable_asymmetry_gating: bool,
 }
 
 impl ChunkScheduler {
@@ -96,7 +97,37 @@ impl ChunkScheduler {
         adaptive_workers: bool,
         enable_hedging: bool,
     ) -> Arc<Self> {
+        Self::new_with_options(
+            total_size,
+            chunk_size,
+            adapter_count,
+            speed,
+            max_retries,
+            max_workers_per_adapter,
+            adaptive_allocation,
+            adaptive_workers,
+            enable_hedging,
+            true,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_with_options(
+        total_size: u64,
+        chunk_size: u64,
+        adapter_count: usize,
+        speed: Arc<SpeedMonitor>,
+        max_retries: usize,
+        max_workers_per_adapter: usize,
+        adaptive_allocation: bool,
+        adaptive_workers: bool,
+        enable_hedging: bool,
+        enable_asymmetry_gating: bool,
+        pre_completed: &[(u64, u64)],
+    ) -> Arc<Self> {
         let mut chunks = Vec::new();
+        let mut completed_count = 0usize;
         let mut offset = 0u64;
         let mut id = 0usize;
         while offset < total_size {
@@ -106,11 +137,19 @@ impl ChunkScheduler {
             } else {
                 None
             };
+            let already_done = pre_completed.iter().any(|&(s, e)| s == offset && e == end);
+            if already_done {
+                completed_count += 1;
+            }
             chunks.push(ChunkEntry {
                 start: offset,
                 end,
-                committed_next: offset,
-                state: ChunkState::Pending,
+                committed_next: if already_done { end + 1 } else { offset },
+                state: if already_done {
+                    ChunkState::Done
+                } else {
+                    ChunkState::Pending
+                },
                 retries: 0,
                 preferred_adapter,
                 failed_adapters: Vec::new(),
@@ -124,7 +163,7 @@ impl ChunkScheduler {
         Arc::new(Self {
             state: Mutex::new(SchedulerState {
                 chunks,
-                completed_count: 0,
+                completed_count,
                 next_attempt_id: 1,
                 fatal_error: None,
                 active_workers_per_adapter: vec![0; adapter_count],
@@ -137,7 +176,17 @@ impl ChunkScheduler {
             adaptive_allocation,
             adaptive_workers,
             enable_hedging,
+            enable_asymmetry_gating,
         })
+    }
+
+    pub fn completed_ranges(&self) -> Vec<(u64, u64)> {
+        let st = self.state.lock().unwrap();
+        st.chunks
+            .iter()
+            .filter(|c| c.state == ChunkState::Done)
+            .map(|c| (c.start, c.end))
+            .collect()
     }
 
     pub fn chunk_count(&self) -> usize {
@@ -180,10 +229,10 @@ impl ChunkScheduler {
     /// Returns true if `adapter_index` is currently gated due to extreme throughput asymmetry
     /// relative to at least one healthy, non-quota-exceeded peer.
     pub fn is_asymmetry_gated(&self, adapter_index: usize) -> bool {
-        if !self.adaptive_allocation || self.adapter_count <= 1 {
+        if !self.enable_asymmetry_gating || !self.adaptive_allocation || self.adapter_count <= 1 {
             return false;
         }
-        let my_speed = self.speed.ewma_bps(adapter_index);
+        let my_speed = self.speed.effective_bps(adapter_index);
         if my_speed <= 0.0 {
             return false;
         }
@@ -195,7 +244,7 @@ impl ChunkScheduler {
             if self.speed.is_quota_exceeded(i) || self.speed.cooldown_remaining(i).is_some() {
                 continue;
             }
-            let peer_bps = self.speed.ewma_bps(i);
+            let peer_bps = self.speed.effective_bps(i);
             if peer_bps > best_healthy_peer {
                 best_healthy_peer = peer_bps;
             }
@@ -208,11 +257,9 @@ impl ChunkScheduler {
         if !self.adaptive_workers || self.adapter_count <= 1 {
             return self.max_workers_per_adapter;
         }
-        let my_speed = self.speed.ewma_bps(adapter_index);
-        let total = self.speed.total_ewma_bps();
+        let my_speed = self.speed.effective_bps(adapter_index);
+        let total = self.speed.total_effective_bps();
         if total <= 0.0 || my_speed <= 0.0 {
-            // Cold start: allow at most 1 worker slot so an unmeasured crawling adapter
-            // cannot grab multiple large chunks before its true speed is known.
             return 1;
         }
         if self.is_asymmetry_gated(adapter_index) {
@@ -344,8 +391,8 @@ impl ChunkScheduler {
                     .iter()
                     .filter(|c| c.state == ChunkState::Pending)
                     .count();
-                let my_speed = self.speed.ewma_bps(adapter_index);
-                let total_speed = self.speed.total_ewma_bps();
+                let my_speed = self.speed.effective_bps(adapter_index);
+                let total_speed = self.speed.total_effective_bps();
                 let is_slow_link = total_speed > 0.0
                     && my_speed > 0.0
                     && (my_speed / total_speed) < (0.75 / self.adapter_count as f64);
@@ -408,7 +455,7 @@ impl ChunkScheduler {
         }
 
         if self.enable_hedging && self.adapter_count > 1 {
-            let my_speed = self.speed.ewma_bps(adapter_index);
+            let my_speed = self.speed.effective_bps(adapter_index);
             let hedge_candidate = st
                 .chunks
                 .iter()
@@ -427,7 +474,7 @@ impl ChunkScheduler {
                     if remaining < MIN_HEDGE_REMAINING_BYTES {
                         return false;
                     }
-                    let primary_speed = self.speed.ewma_bps(primary.adapter_index);
+                    let primary_speed = self.speed.effective_bps(primary.adapter_index);
                     let extreme_asymmetry = my_speed > 0.0
                         && primary_speed > 0.0
                         && my_speed >= primary_speed * HEDGE_EXTREME_RATIO;

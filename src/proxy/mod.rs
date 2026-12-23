@@ -2,7 +2,8 @@
 //!
 //! Distributes separate outbound TCP connections across all enabled, healthy Windows
 //! adapters using strict `IP_UNICAST_IF` socket pinning (`connect_tcp_pinned`) with
-//! automatic failover when an adapter fails to reach a destination.
+//! health-weighted round-robin, per-adapter failure cooldown, automatic failover, and
+//! a live recent-flow log proving which WAN carried each connection.
 //!
 //! NOTE: This load-balances *separate connections* (like Net-merge / Dispatch-proxy).
 //! Single-connection system-wide packet bonding requires a remote relay (`relay/`).
@@ -10,18 +11,22 @@
 use crate::error::{LoomError, LoomResult};
 use crate::logs::LogBuffer;
 use crate::net::{NetworkAdapter, connect_tcp_pinned};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
+const MAX_RECENT_FLOWS: usize = 25;
+const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
+
 #[derive(Debug, Clone)]
 pub struct ProxyAdapterChoice {
     pub adapter: NetworkAdapter,
+    pub egress_ip: Option<String>,
     /// Relative scheduling weight (>= 1).
     pub weight: u32,
 }
@@ -30,10 +35,24 @@ pub struct ProxyAdapterChoice {
 pub struct ProxyAdapterStats {
     pub ipv4: String,
     pub alias: String,
+    pub egress_ip: Option<String>,
     pub connections: u64,
     pub rx_bytes: u64,
     pub tx_bytes: u64,
     pub failovers: u64,
+    pub cooling_down: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct RecentProxyFlow {
+    pub timestamp_secs: u64,
+    pub protocol: &'static str,
+    pub target: String,
+    pub adapter_alias: String,
+    pub adapter_ipv4: String,
+    pub egress_ip: Option<String>,
+    pub failover: bool,
+    pub status: &'static str,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -45,14 +64,40 @@ pub struct ProxyStatsSnapshot {
     pub total_connections: u64,
     pub total_failovers: u64,
     pub per_adapter: Vec<ProxyAdapterStats>,
+    pub recent_flows: Vec<RecentProxyFlow>,
 }
 
 struct AdapterCounters {
     adapter: NetworkAdapter,
+    egress_ip: Mutex<Option<String>>,
     connections: AtomicU64,
     rx_bytes: AtomicU64,
     tx_bytes: AtomicU64,
     failovers: AtomicU64,
+    cooldown_until: Mutex<Option<Instant>>,
+}
+
+impl AdapterCounters {
+    fn is_cooling(&self) -> bool {
+        self.cooldown_until
+            .lock()
+            .ok()
+            .and_then(|g| *g)
+            .map(|u| u > Instant::now())
+            .unwrap_or(false)
+    }
+
+    fn set_cooldown(&self, dur: Duration) {
+        if let Ok(mut g) = self.cooldown_until.lock() {
+            *g = Some(Instant::now() + dur);
+        }
+    }
+
+    fn clear_cooldown(&self) {
+        if let Ok(mut g) = self.cooldown_until.lock() {
+            *g = None;
+        }
+    }
 }
 
 struct ProxyState {
@@ -64,6 +109,7 @@ struct ProxyState {
 #[derive(Clone)]
 pub struct MultiWanProxy {
     state: Arc<RwLock<ProxyState>>,
+    recent_flows: Arc<Mutex<VecDeque<RecentProxyFlow>>>,
     active_conns: Arc<AtomicUsize>,
     total_conns: Arc<AtomicU64>,
     total_failovers: Arc<AtomicU64>,
@@ -79,6 +125,7 @@ impl MultiWanProxy {
                 rr_cursor: 0,
                 counters: HashMap::new(),
             })),
+            recent_flows: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_FLOWS))),
             active_conns: Arc::new(AtomicUsize::new(0)),
             total_conns: Arc::new(AtomicU64::new(0)),
             total_failovers: Arc::new(AtomicU64::new(0)),
@@ -87,26 +134,62 @@ impl MultiWanProxy {
         }
     }
 
+    fn record_flow(
+        &self,
+        protocol: &'static str,
+        target: String,
+        adapter_alias: String,
+        adapter_ipv4: String,
+        egress_ip: Option<String>,
+        failover: bool,
+        status: &'static str,
+    ) {
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        if let Ok(mut q) = self.recent_flows.lock() {
+            if q.len() >= MAX_RECENT_FLOWS {
+                q.pop_front();
+            }
+            q.push_back(RecentProxyFlow {
+                timestamp_secs: ts,
+                protocol,
+                target,
+                adapter_alias,
+                adapter_ipv4,
+                egress_ip,
+                failover,
+                status,
+            });
+        }
+    }
+
     pub fn update_adapters(&self, choices: Vec<ProxyAdapterChoice>) {
         if let Ok(mut st) = self.state.write() {
             for c in &choices {
                 let key = c.adapter.ipv4.to_string();
-                st.counters.entry(key).or_insert_with(|| {
+                let entry = st.counters.entry(key).or_insert_with(|| {
                     Arc::new(AdapterCounters {
                         adapter: c.adapter.clone(),
+                        egress_ip: Mutex::new(c.egress_ip.clone()),
                         connections: AtomicU64::new(0),
                         rx_bytes: AtomicU64::new(0),
                         tx_bytes: AtomicU64::new(0),
                         failovers: AtomicU64::new(0),
+                        cooldown_until: Mutex::new(None),
                     })
                 });
+                if c.egress_ip.is_some() {
+                    if let Ok(mut e) = entry.egress_ip.lock() {
+                        *e = c.egress_ip.clone();
+                    }
+                }
             }
             st.choices = choices;
         }
     }
 
-    /// Returns adapters ordered starting at the next weighted round-robin selection,
-    /// so every remaining healthy adapter serves as an automatic failover target.
     fn ordered_candidates(&self) -> Vec<(NetworkAdapter, Arc<AdapterCounters>)> {
         let Ok(mut st) = self.state.write() else {
             return Vec::new();
@@ -114,10 +197,26 @@ impl MultiWanProxy {
         if st.choices.is_empty() {
             return Vec::new();
         }
+        let choice_count = st.choices.len();
         let mut ring: Vec<usize> = Vec::new();
         for (idx, c) in st.choices.iter().enumerate() {
+            let key = c.adapter.ipv4.to_string();
+            let cooling = st
+                .counters
+                .get(&key)
+                .map(|cnt| cnt.is_cooling())
+                .unwrap_or(false);
+            if cooling {
+                continue;
+            }
             let reps = c.weight.clamp(1, 8) as usize;
             for _ in 0..reps {
+                ring.push(idx);
+            }
+        }
+        // If every adapter is cooling down, include all choices for recovery attempt.
+        if ring.is_empty() {
+            for idx in 0..choice_count {
                 ring.push(idx);
             }
         }
@@ -125,10 +224,10 @@ impl MultiWanProxy {
         st.rr_cursor = st.rr_cursor.wrapping_add(1);
         let first_idx = ring[pick_pos];
 
-        let choice_count = st.choices.len();
         let mut out = Vec::with_capacity(choice_count);
         let mut push_idx = |i: usize| {
             let ad = st.choices[i].adapter.clone();
+            let eg = st.choices[i].egress_ip.clone();
             let key = ad.ipv4.to_string();
             let cnt = st
                 .counters
@@ -136,10 +235,12 @@ impl MultiWanProxy {
                 .or_insert_with(|| {
                     Arc::new(AdapterCounters {
                         adapter: ad.clone(),
+                        egress_ip: Mutex::new(eg),
                         connections: AtomicU64::new(0),
                         rx_bytes: AtomicU64::new(0),
                         tx_bytes: AtomicU64::new(0),
                         failovers: AtomicU64::new(0),
+                        cooldown_until: Mutex::new(None),
                     })
                 })
                 .clone();
@@ -151,6 +252,8 @@ impl MultiWanProxy {
                 push_idx(i);
             }
         }
+        // Stable partition: put non-cooling adapters before cooling ones.
+        out.sort_by_key(|(_, cnt)| if cnt.is_cooling() { 1u8 } else { 0u8 });
         out
     }
 
@@ -163,17 +266,25 @@ impl MultiWanProxy {
         let mut per_adapter = Vec::new();
         if let Ok(st) = self.state.read() {
             for cnt in st.counters.values() {
+                let egress_ip = cnt.egress_ip.lock().ok().and_then(|g| g.clone());
                 per_adapter.push(ProxyAdapterStats {
                     ipv4: cnt.adapter.ipv4.to_string(),
                     alias: cnt.adapter.short_label(),
+                    egress_ip,
                     connections: cnt.connections.load(Ordering::Relaxed),
                     rx_bytes: cnt.rx_bytes.load(Ordering::Relaxed),
                     tx_bytes: cnt.tx_bytes.load(Ordering::Relaxed),
                     failovers: cnt.failovers.load(Ordering::Relaxed),
+                    cooling_down: cnt.is_cooling(),
                 });
             }
         }
         per_adapter.sort_by(|a, b| a.alias.cmp(&b.alias));
+        let recent_flows = self
+            .recent_flows
+            .lock()
+            .map(|q| q.iter().rev().cloned().collect())
+            .unwrap_or_default();
         ProxyStatsSnapshot {
             running,
             http_addr: http_addr.to_string(),
@@ -182,14 +293,17 @@ impl MultiWanProxy {
             total_connections: self.total_conns.load(Ordering::Relaxed),
             total_failovers: self.total_failovers.load(Ordering::Relaxed),
             per_adapter,
+            recent_flows,
         }
     }
 
     async fn dial_with_failover(
         &self,
+        protocol: &'static str,
         host: &str,
         port: u16,
     ) -> LoomResult<(TcpStream, Arc<AdapterCounters>)> {
+        let target = format!("{host}:{port}");
         let addr = resolve_ipv4(host, port).await?;
         let candidates = self.ordered_candidates();
         if candidates.is_empty() {
@@ -204,27 +318,40 @@ impl MultiWanProxy {
                 .await
             {
                 Ok(stream) => {
+                    counters.clear_cooldown();
                     counters.connections.fetch_add(1, Ordering::Relaxed);
                     self.total_conns.fetch_add(1, Ordering::Relaxed);
-                    if attempt > 0 {
+                    let failover = attempt > 0;
+                    if failover {
                         counters.failovers.fetch_add(1, Ordering::Relaxed);
                         self.total_failovers.fetch_add(1, Ordering::Relaxed);
                         self.logs.warn(
                             "proxy",
                             format!(
-                                "Failover succeeded to {} ({}) for {host}:{port}",
+                                "Failover succeeded to {} ({}) for {target}",
                                 adapter.short_label(),
                                 adapter.ipv4
                             ),
                         );
                     }
+                    let eg = counters.egress_ip.lock().ok().and_then(|g| g.clone());
+                    self.record_flow(
+                        protocol,
+                        target,
+                        adapter.short_label(),
+                        adapter.ipv4.to_string(),
+                        eg,
+                        failover,
+                        "OK",
+                    );
                     return Ok((stream, counters));
                 }
                 Err(err) => {
+                    counters.set_cooldown(DIAL_FAILURE_COOLDOWN);
                     self.logs.warn(
                         "proxy",
                         format!(
-                            "Connect via {} ({}) failed for {host}:{port}: {err}",
+                            "Connect via {} ({}) failed for {target} (5s cooldown): {err}",
                             adapter.short_label(),
                             adapter.ipv4
                         ),
@@ -233,6 +360,15 @@ impl MultiWanProxy {
                 }
             }
         }
+        self.record_flow(
+            protocol,
+            target,
+            "none".into(),
+            "-".into(),
+            None,
+            false,
+            "FAILED",
+        );
         Err(last_err.unwrap_or_else(|| LoomError::Network("All proxy adapters failed.".into())))
     }
 
@@ -303,9 +439,7 @@ impl MultiWanProxy {
             };
             let proxy = self.clone();
             tokio::spawn(async move {
-                if let Err(err) = proxy.handle_http_client(client).await {
-                    let _ = err;
-                }
+                let _ = proxy.handle_http_client(client).await;
             });
         }
         self.logs.info("proxy", "HTTP/CONNECT proxy stopped");
@@ -341,7 +475,7 @@ impl MultiWanProxy {
 
         if method.eq_ignore_ascii_case("CONNECT") {
             let (host, port) = parse_host_port(target, 443)?;
-            match self.dial_with_failover(&host, port).await {
+            match self.dial_with_failover("CONNECT", &host, port).await {
                 Ok((remote, counters)) => {
                     client
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
@@ -357,7 +491,6 @@ impl MultiWanProxy {
             return Ok(());
         }
 
-        // Standard plain HTTP proxy request (e.g., GET http://host[:port]/path HTTP/1.1)
         let stripped = target
             .strip_prefix("http://")
             .ok_or_else(|| LoomError::Http(format!("Unsupported proxy target: {target}")))?;
@@ -366,7 +499,7 @@ impl MultiWanProxy {
             None => (stripped, "/"),
         };
         let (host, port) = parse_host_port(authority, 80)?;
-        match self.dial_with_failover(&host, port).await {
+        match self.dial_with_failover("HTTP", &host, port).await {
             Ok((mut remote, counters)) => {
                 let mut rebuilt = format!("{method} {path} {version}\r\n");
                 for line in lines {
@@ -441,7 +574,6 @@ impl MultiWanProxy {
         let mut req_hdr = [0u8; 4];
         client.read_exact(&mut req_hdr).await?;
         if req_hdr[0] != 0x05 || req_hdr[1] != 0x01 {
-            // Only CONNECT (0x01) is supported.
             client
                 .write_all(&[0x05, 0x07, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                 .await?;
@@ -472,7 +604,7 @@ impl MultiWanProxy {
         client.read_exact(&mut port_buf).await?;
         let port = u16::from_be_bytes(port_buf);
 
-        match self.dial_with_failover(&host, port).await {
+        match self.dial_with_failover("SOCKS5", &host, port).await {
             Ok((remote, counters)) => {
                 client
                     .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
@@ -489,7 +621,6 @@ impl MultiWanProxy {
     }
 }
 
-/// Zero-macro helper racing a future against `stop_rx` becoming true.
 mod tokio {
     pub use ::tokio::*;
     use std::future::Future;

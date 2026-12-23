@@ -13,18 +13,26 @@ use crate::net::{
 };
 use crate::proxy::{MultiWanProxy, ProxyAdapterChoice};
 use crate::settings::{AppSettings, json_esc, json_unesc};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const INDEX_HTML: &str = include_str!("index.html");
+const ADAPTER_SPARK_LEN: usize = 30;
+
+fn now_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
 
 #[derive(Debug, Clone)]
 struct LiveAdapter {
@@ -34,8 +42,20 @@ struct LiveAdapter {
     unicast_if: bool,
     rx_bps: f64,
     tx_bps: f64,
+    rx_history: VecDeque<f64>,
+    last_updated_secs: u64,
     history: ProbeHistory,
     metrics: StabilityMetrics,
+}
+
+#[derive(Debug, Clone)]
+struct DownloadAdapterShare {
+    alias: String,
+    ipv4: String,
+    app_bytes: u64,
+    share_pct: f64,
+    avg_mbs: f64,
+    retries: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -51,6 +71,7 @@ struct DownloadUiState {
     elapsed_secs: f64,
     sha256: Option<String>,
     error: Option<String>,
+    adapters: Vec<DownloadAdapterShare>,
 }
 
 struct UiEventSink {
@@ -102,8 +123,10 @@ impl AppState {
             Duration::from_secs(settings.connect_timeout_secs),
             logs.clone(),
         );
-        let mut dl = DownloadUiState::default();
-        dl.state = "Idle".to_string();
+        let dl = DownloadUiState {
+            state: "Idle".to_string(),
+            ..Default::default()
+        };
         Self {
             settings: Arc::new(RwLock::new(settings)),
             adapters: Arc::new(RwLock::new(Vec::new())),
@@ -119,26 +142,34 @@ impl AppState {
     pub async fn refresh_adapters(&self) {
         let discovered = discover_adapters();
         let checks = check_connectivity_all(&discovered, Duration::from_secs(5)).await;
-        let mut updated = Vec::new();
-        let existing_hist: HashMap<String, ProbeHistory> = self
+        let existing: HashMap<String, (ProbeHistory, VecDeque<f64>, f64, f64)> = self
             .adapters
             .read()
             .map(|list| {
                 list.iter()
-                    .map(|a| (a.adapter.ipv4.to_string(), a.history.clone()))
+                    .map(|a| {
+                        (
+                            a.adapter.ipv4.to_string(),
+                            (a.history.clone(), a.rx_history.clone(), a.rx_bps, a.tx_bps),
+                        )
+                    })
                     .collect()
             })
             .unwrap_or_default();
 
+        let ts = now_secs();
+        let mut updated = Vec::new();
         for c in checks {
             let key = c.adapter.ipv4.to_string();
-            let mut history = existing_hist.get(&key).cloned().unwrap_or_default();
-            history.record(if c.online {
-                Some(c.latency_ms as f64)
+            let (history, rx_history, rx_bps, tx_bps) =
+                existing.get(&key).cloned().unwrap_or_default();
+            let metrics = if c.online {
+                history.metrics()
             } else {
-                None
-            });
-            let metrics = history.metrics();
+                let mut h = history.clone();
+                h.record(None);
+                h.metrics()
+            };
             let unicast_if =
                 probe_unicast_if_supported(c.adapter.ipv4, c.adapter.if_index).unwrap_or(false);
             updated.push(LiveAdapter {
@@ -146,8 +177,10 @@ impl AppState {
                 egress_ip: c.egress_ip,
                 colo: c.colo,
                 unicast_if,
-                rx_bps: 0.0,
-                tx_bps: 0.0,
+                rx_bps,
+                tx_bps,
+                rx_history,
+                last_updated_secs: ts,
                 history,
                 metrics,
             });
@@ -164,7 +197,7 @@ impl AppState {
 
     pub async fn monitor_tick(&self) {
         let counters = snapshot_adapter_io_counters();
-        let (dt, deltas) = {
+        let deltas = {
             let mut guard = self.last_io.lock().unwrap();
             let now = Instant::now();
             let dt = now.duration_since(guard.0).as_secs_f64().max(0.25);
@@ -177,9 +210,8 @@ impl AppState {
                 }
             }
             *guard = (now, counters);
-            (dt, map)
+            map
         };
-        let _ = dt;
 
         let snapshot: Vec<NetworkAdapter> = self
             .adapters
@@ -203,15 +235,21 @@ impl AppState {
             }
         }
 
+        let ts = now_secs();
         if let Ok(mut list) = self.adapters.write() {
             for a in list.iter_mut() {
                 if let Some(&(rx, tx)) = deltas.get(&a.adapter.alias) {
                     a.rx_bps = rx;
                     a.tx_bps = tx;
+                    if a.rx_history.len() >= ADAPTER_SPARK_LEN {
+                        a.rx_history.pop_front();
+                    }
+                    a.rx_history.push_back(rx);
                 }
                 if let Some(&rtt) = rtts.get(&a.adapter.ipv4.to_string()) {
                     a.history.record(rtt);
                     a.metrics = a.history.metrics();
+                    a.last_updated_secs = ts;
                 }
             }
         }
@@ -236,6 +274,7 @@ impl AppState {
             };
             choices.push(ProxyAdapterChoice {
                 adapter: a.adapter,
+                egress_ip: a.egress_ip,
                 weight,
             });
         }
@@ -276,7 +315,14 @@ impl AppState {
         Ok(true)
     }
 
-    fn start_download(&self, url: String, filename: String, dir: String) -> LoomResult<()> {
+    fn start_download(
+        &self,
+        url: String,
+        filename: String,
+        dir: String,
+        resume: bool,
+        keep_partial: bool,
+    ) -> LoomResult<()> {
         if !(url.starts_with("http://") || url.starts_with("https://")) {
             return Err(LoomError::Config(
                 "URL must start with http:// or https://".into(),
@@ -298,7 +344,7 @@ impl AppState {
         };
         let fname = if filename.trim().is_empty() {
             url.split('/')
-                .last()
+                .next_back()
                 .and_then(|s| s.split('?').next())
                 .filter(|s| !s.is_empty())
                 .unwrap_or("temporal_loom_download.bin")
@@ -317,6 +363,9 @@ impl AppState {
         cfg.connect_timeout = Duration::from_secs(settings.connect_timeout_secs);
         cfg.stall_timeout = Duration::from_secs(settings.stall_timeout_secs);
         cfg.enable_hedging = settings.enable_hedging;
+        cfg.enable_asymmetry_gating = settings.enable_asymmetry_gating;
+        cfg.resume_if_possible = resume;
+        cfg.keep_partial_on_cancel = keep_partial;
         cfg.verify_sha256 = settings.verify_sha256;
         cfg.quiet = true;
         if !settings.auto_select_adapters {
@@ -338,13 +387,19 @@ impl AppState {
             let mut st = self.download.lock().unwrap();
             *st = DownloadUiState {
                 running: true,
-                state: "Downloading…".into(),
+                state: if resume {
+                    "Resuming / Checking…".into()
+                } else {
+                    "Downloading…".into()
+                },
                 output_path: output_path.clone(),
                 ..Default::default()
             };
         }
-        self.logs
-            .info("download", format!("Started {url} -> {output_path}"));
+        self.logs.info(
+            "download",
+            format!("Started {url} -> {output_path} (resume={resume})"),
+        );
 
         let dl_state = Arc::clone(&self.download);
         let dl_cancel = Arc::clone(&self.dl_cancel);
@@ -373,6 +428,18 @@ impl AppState {
                     st.simultaneous_pct = rep.simultaneous_utilization_pct;
                     st.sha256 = rep.sha256.clone();
                     st.error = None;
+                    st.adapters = rep
+                        .adapters
+                        .iter()
+                        .map(|a| DownloadAdapterShare {
+                            alias: a.alias.clone(),
+                            ipv4: a.ipv4.clone(),
+                            app_bytes: a.app_bytes,
+                            share_pct: a.share_pct,
+                            avg_mbs: a.avg_mbytes_per_sec,
+                            retries: a.retries,
+                        })
+                        .collect();
                     logs.info(
                         "download",
                         format!(
@@ -385,12 +452,16 @@ impl AppState {
                 }
                 Err(err) => {
                     st.state = if matches!(err, LoomError::Cancelled) {
-                        "Cancelled".into()
+                        if keep_partial {
+                            "Paused (Resumable)".into()
+                        } else {
+                            "Cancelled".into()
+                        }
                     } else {
                         "Failed".into()
                     };
                     st.instant_bps = 0.0;
-                    st.error = Some(err.to_string());
+                    st.error = Some(friendly_error(&err));
                     logs.error("download", err.to_string());
                 }
             }
@@ -415,11 +486,12 @@ impl AppState {
             }
         };
         let proxy = self.proxy.snapshot(proxy_running, &http_addr, &socks_addr);
+        let cur_ts = now_secs();
 
         let total_rx_bps: f64 = adapters.iter().map(|a| a.rx_bps).sum();
         let total_tx_bps: f64 = adapters.iter().map(|a| a.tx_bps).sum();
 
-        let mut out = String::with_capacity(4096);
+        let mut out = String::with_capacity(6144);
         let _ = write!(
             out,
             "{{\"version\":\"{VERSION}\",\"total_rx_bps\":{total_rx_bps:.1},\"total_tx_bps\":{total_tx_bps:.1},\"adapters\":["
@@ -434,6 +506,11 @@ impl AppState {
                 .rtt_ms
                 .map(|v| format!("{v:.1}"))
                 .unwrap_or_else(|| "null".into());
+            let jitter_s = a
+                .metrics
+                .jitter_ms
+                .map(|v| format!("{v:.1}"))
+                .unwrap_or_else(|| "null".into());
             let if_s = a
                 .adapter
                 .if_index
@@ -444,9 +521,11 @@ impl AppState {
                 .route_metric
                 .map(|v| v.to_string())
                 .unwrap_or_else(|| "null".into());
+            let age_secs = cur_ts.saturating_sub(a.last_updated_secs);
+            let hist_s: Vec<String> = a.rx_history.iter().map(|v| format!("{v:.0}")).collect();
             let _ = write!(
                 out,
-                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"if_index\":{if_s},\"metric\":{met_s},\"unicast_if\":{},\"enabled\":{enabled},\"egress_ip\":\"{}\",\"colo\":\"{}\",\"rx_bps\":{:.1},\"tx_bps\":{:.1},\"rtt_ms\":{rtt_s},\"loss_pct\":{:.1},\"stability\":{},\"status\":\"{}\"}}",
+                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"if_index\":{if_s},\"metric\":{met_s},\"unicast_if\":{},\"enabled\":{enabled},\"egress_ip\":\"{}\",\"colo\":\"{}\",\"rx_bps\":{:.1},\"tx_bps\":{:.1},\"rtt_ms\":{rtt_s},\"jitter_ms\":{jitter_s},\"loss_pct\":{:.1},\"stability\":{},\"status\":\"{}\",\"age_secs\":{age_secs},\"rx_history\":[{}]}}",
                 json_esc(&a.adapter.short_label()),
                 json_esc(&a.adapter.ipv4.to_string()),
                 a.unicast_if,
@@ -456,12 +535,13 @@ impl AppState {
                 a.tx_bps,
                 a.metrics.packet_loss_pct,
                 a.metrics.stability_score,
-                a.metrics.status
+                a.metrics.status,
+                hist_s.join(",")
             );
         }
         let _ = write!(
             out,
-            "],\"download\":{{\"running\":{},\"state\":\"{}\",\"output_path\":\"{}\",\"downloaded_bytes\":{},\"total_bytes\":{},\"instant_bps\":{:.1},\"avg_bps\":{:.1},\"simultaneous_pct\":{:.1},\"elapsed_secs\":{:.2},\"sha256\":{},\"error\":{}}},",
+            "],\"download\":{{\"running\":{},\"state\":\"{}\",\"output_path\":\"{}\",\"downloaded_bytes\":{},\"total_bytes\":{},\"instant_bps\":{:.1},\"avg_bps\":{:.1},\"simultaneous_pct\":{:.1},\"elapsed_secs\":{:.2},\"sha256\":{},\"error\":{},\"adapters\":[",
             dl.running,
             json_esc(&dl.state),
             json_esc(&dl.output_path),
@@ -480,9 +560,24 @@ impl AppState {
                 .map(|s| format!("\"{}\"", json_esc(s)))
                 .unwrap_or_else(|| "null".into()),
         );
+        for (i, ad) in dl.adapters.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"app_bytes\":{},\"share_pct\":{:.1},\"avg_mbs\":{:.2},\"retries\":{}}}",
+                json_esc(&ad.alias),
+                json_esc(&ad.ipv4),
+                ad.app_bytes,
+                ad.share_pct,
+                ad.avg_mbs,
+                ad.retries
+            );
+        }
         let _ = write!(
             out,
-            "\"proxy\":{{\"running\":{},\"http_addr\":\"{}\",\"socks5_addr\":\"{}\",\"active_connections\":{},\"total_connections\":{},\"total_failovers\":{},\"per_adapter\":[",
+            "]}},\"proxy\":{{\"running\":{},\"http_addr\":\"{}\",\"socks5_addr\":\"{}\",\"active_connections\":{},\"total_connections\":{},\"total_failovers\":{},\"per_adapter\":[",
             proxy.running,
             json_esc(&proxy.http_addr),
             json_esc(&proxy.socks5_addr),
@@ -496,13 +591,33 @@ impl AppState {
             }
             let _ = write!(
                 out,
-                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"connections\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"failovers\":{}}}",
+                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"egress_ip\":\"{}\",\"connections\":{},\"rx_bytes\":{},\"tx_bytes\":{},\"failovers\":{},\"cooling_down\":{}}}",
                 json_esc(&p.alias),
                 json_esc(&p.ipv4),
+                json_esc(p.egress_ip.as_deref().unwrap_or("")),
                 p.connections,
                 p.rx_bytes,
                 p.tx_bytes,
-                p.failovers
+                p.failovers,
+                p.cooling_down
+            );
+        }
+        let _ = write!(out, "],\"recent_flows\":[");
+        for (i, f) in proxy.recent_flows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"ts\":{},\"protocol\":\"{}\",\"target\":\"{}\",\"adapter\":\"{}\",\"ipv4\":\"{}\",\"egress_ip\":\"{}\",\"failover\":{},\"status\":\"{}\"}}",
+                f.timestamp_secs,
+                f.protocol,
+                json_esc(&f.target),
+                json_esc(&f.adapter_alias),
+                json_esc(&f.adapter_ipv4),
+                json_esc(f.egress_ip.as_deref().unwrap_or("")),
+                f.failover,
+                f.status
             );
         }
         let _ = write!(
@@ -525,6 +640,25 @@ impl AppState {
         }
         out.push_str("]}");
         out
+    }
+}
+
+fn friendly_error(err: &LoomError) -> String {
+    match err {
+        LoomError::RangeNotSupported(_) => {
+            "This server does not allow split (HTTP Range) downloads. Try a direct file link."
+                .into()
+        }
+        LoomError::ValidatorMismatch(_) => {
+            "The file on the server changed during download, so Temporal Loom stopped to prevent corruption."
+                .into()
+        }
+        LoomError::RateLimited { .. } => {
+            "The server temporarily rate-limited requests (HTTP 429/503). Wait a moment and retry."
+                .into()
+        }
+        LoomError::Cancelled => "Download stopped cleanly.".into(),
+        other => other.to_string(),
     }
 }
 
@@ -613,7 +747,7 @@ fn launch_app_window(url: &str) {
         if Path::new(edge).exists() {
             let _ = Command::new(edge)
                 .arg(format!("--app={url}"))
-                .arg("--window-size=1220,820")
+                .arg("--window-size=1240,840")
                 .spawn();
             return;
         }
@@ -692,7 +826,9 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
             let url = extract_json_str(body, "url").unwrap_or_default();
             let filename = extract_json_str(body, "filename").unwrap_or_default();
             let dir = extract_json_str(body, "dir").unwrap_or_default();
-            match state.start_download(url, filename, dir) {
+            let resume = body.contains("\"resume\":true");
+            let keep_partial = body.contains("\"keep_partial\":true");
+            match state.start_download(url, filename, dir, resume, keep_partial) {
                 Ok(()) => {
                     write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
                 }
