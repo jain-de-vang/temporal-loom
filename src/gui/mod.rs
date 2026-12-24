@@ -40,6 +40,7 @@ fn now_secs() -> u64 {
 #[derive(Debug, Clone)]
 struct LiveAdapter {
     adapter: NetworkAdapter,
+    online: bool,
     egress_ip: Option<String>,
     colo: Option<String>,
     unicast_if: bool,
@@ -197,6 +198,7 @@ impl AppState {
                 probe_unicast_if_supported(c.adapter.ipv4, c.adapter.if_index).unwrap_or(false);
             updated.push(LiveAdapter {
                 adapter: c.adapter,
+                online: c.online,
                 egress_ip: c.egress_ip,
                 colo: c.colo,
                 unicast_if,
@@ -302,7 +304,7 @@ impl AppState {
             if !settings.adapter_is_enabled(&a.adapter.ipv4) {
                 continue;
             }
-            if a.metrics.status == "Offline" {
+            if !a.online || a.metrics.status == "Offline" {
                 continue;
             }
             let weight = match a.metrics.stability_score {
@@ -1227,8 +1229,10 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
                 )
                 .await;
             }
-            {
+            let ports_changed = {
                 let mut cur = state.settings.write().unwrap();
+                let changed = cur.http_proxy_port != parsed.http_proxy_port
+                    || cur.socks5_proxy_port != parsed.socks5_proxy_port;
                 cur.auto_select_adapters = parsed.auto_select_adapters;
                 cur.enable_hedging = parsed.enable_hedging;
                 cur.enable_asymmetry_gating = parsed.enable_asymmetry_gating;
@@ -1244,6 +1248,17 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
                 cur.operating_mode = parsed.operating_mode;
                 cur.domain_rules = parsed.domain_rules;
                 let _ = cur.save_default();
+                changed
+            };
+            if ports_changed && (state.is_proxy_running() || state.is_system_proxy_active()) {
+                let _ = state.set_system_proxy_enabled(false).await;
+                if state.is_proxy_running() {
+                    let _ = state.toggle_proxy();
+                }
+                state.logs.warn(
+                    "settings",
+                    "Proxy ports changed — stopped proxy and restored Windows settings to avoid orphaned port.",
+                );
             }
             state.logs.info("settings", "Updated and saved settings");
             state.sync_proxy_choices();

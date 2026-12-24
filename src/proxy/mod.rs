@@ -434,17 +434,37 @@ impl MultiWanProxy {
         let addr = match resolve_ipv4(host, port, self.connect_timeout).await {
             Ok(a) => a,
             Err(err) => {
-                self.logs
-                    .warn("proxy", format!("DNS failed for {target}: {err}"));
-                self.record_flow(
-                    protocol,
-                    target,
-                    "dns".into(),
-                    "-".into(),
-                    None,
-                    false,
-                    "DNS_ERR",
-                );
+                let is_ipv6_only = host.eq_ignore_ascii_case("ipv6.msftconnecttest.com")
+                    || err.to_string().contains("No IPv4 address found");
+                if is_ipv6_only {
+                    self.logs.info(
+                        "proxy",
+                        format!(
+                            "Skipped IPv6-only host {target} (expected for Windows IPv6 probes)"
+                        ),
+                    );
+                    self.record_flow(
+                        protocol,
+                        target,
+                        "ipv6".into(),
+                        "-".into(),
+                        None,
+                        false,
+                        "IPV6_ONLY",
+                    );
+                } else {
+                    self.logs
+                        .warn("proxy", format!("DNS failed for {target}: {err}"));
+                    self.record_flow(
+                        protocol,
+                        target,
+                        "dns".into(),
+                        "-".into(),
+                        None,
+                        false,
+                        "DNS_ERR",
+                    );
+                }
                 return Err(err);
             }
         };

@@ -1456,3 +1456,102 @@ fn proxy_handles_large_headers_origin_form_and_never_sends_empty_error() {
         srv_task.abort();
     });
 }
+
+#[test]
+fn proxy_survives_adapter_disconnect_all_offline_and_reconnect() {
+    use temporal_loom::logs::LogBuffer;
+    use temporal_loom::proxy::{MultiWanProxy, ProxyAdapterChoice};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = srv.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    if s.read(&mut buf).await.unwrap_or(0) > 0 {
+                        let _ = s
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK",
+                            )
+                            .await;
+                    }
+                });
+            }
+        });
+
+        let dead = NetworkAdapter {
+            if_index: Some(99),
+            alias: "Dead".into(),
+            description: "Unplugged".into(),
+            ipv4: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            ipv6_addrs: Vec::new(),
+            gateway: None,
+            route_metric: Some(500),
+            prefix_len: Some(24),
+            is_up: true,
+        };
+        let proxy = MultiWanProxy::new(Duration::from_millis(300), LogBuffer::new());
+        let plist = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paddr = plist.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let p_run = proxy.clone();
+        let ptask = tokio::spawn(async move { p_run.serve_http_listener(plist, stop_rx).await });
+
+        let do_get = |host: String| async move {
+            let mut c = tokio::net::TcpStream::connect(paddr).await.unwrap();
+            let req = format!("GET http://{host}/ HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\n\r\n");
+            c.write_all(req.as_bytes()).await.unwrap();
+            let mut out = Vec::new();
+            c.read_to_end(&mut out).await.unwrap();
+            String::from_utf8_lossy(&out).to_string()
+        };
+
+        // 1. Dead + Healthy -> fails over cleanly without crash.
+        proxy.update_adapters(vec![
+            ProxyAdapterChoice {
+                adapter: dead,
+                egress_ip: None,
+                weight: 1,
+                priority: 1,
+                rtt_ms: None,
+            },
+            ProxyAdapterChoice {
+                adapter: loopback_adapter("Healthy"),
+                egress_ip: Some("127.0.0.1".into()),
+                weight: 1,
+                priority: 2,
+                rtt_ms: Some(1.0),
+            },
+        ]);
+        let r1 = do_get(srv_addr.to_string()).await;
+        assert!(r1.starts_with("HTTP/1.1 200 OK"), "failover failed: {r1}");
+
+        // 2. All adapters disconnected -> returns HTTP 502 (NEVER crashes or sends 0 bytes).
+        proxy.update_adapters(vec![]);
+        let r2 = do_get(srv_addr.to_string()).await;
+        assert!(r2.starts_with("HTTP/1.1 502"), "expected 502 when offline: {r2}");
+
+        // 3. Adapter reconnects -> recovers immediately.
+        proxy.update_adapters(vec![ProxyAdapterChoice {
+            adapter: loopback_adapter("Healthy"),
+            egress_ip: Some("127.0.0.1".into()),
+            weight: 1,
+            priority: 1,
+            rtt_ms: Some(1.0),
+        }]);
+        let r3 = do_get(srv_addr.to_string()).await;
+        assert!(r3.starts_with("HTTP/1.1 200 OK"), "reconnect failed: {r3}");
+
+        let _ = stop_tx.send(true);
+        let _ = ptask.await;
+        srv_task.abort();
+    });
+}

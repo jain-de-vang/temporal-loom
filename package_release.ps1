@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist\TemporalLoom-win64'
-$zip = Join-Path $root 'dist\TemporalLoom-v1.1.0-alpha.4-win64.zip'
+$zip = Join-Path $root 'dist\TemporalLoom-v1.1.0-alpha.5-win64.zip'
 
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 if (Test-Path $zip) { Remove-Item -Force $zip }
