@@ -30,6 +30,8 @@ pub struct AppSettings {
     pub adapter_priorities: HashMap<String, u16>,
     /// Optional domain routing rules (`pattern` -> `adapter_ip`), e.g. `*.github.com=192.168.10.5`.
     pub domain_rules: Vec<(String, String)>,
+    /// Whether the user explicitly opted in to managing Windows HKCU system proxy.
+    pub manage_system_proxy: bool,
 }
 
 impl Default for AppSettings {
@@ -53,6 +55,7 @@ impl Default for AppSettings {
             operating_mode: "balanced".to_string(),
             adapter_priorities: HashMap::new(),
             domain_rules: Vec::new(),
+            manage_system_proxy: false,
         }
     }
 }
@@ -135,7 +138,7 @@ impl AppSettings {
             .map(|(pat, ip)| format!("\"{}={}\"", json_esc(pat), json_esc(ip)))
             .collect();
         format!(
-            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}]\n}}\n",
+            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}],\n  \"manage_system_proxy\": {}\n}}\n",
             self.auto_select_adapters,
             enabled.join(", "),
             self.chunk_size_mb,
@@ -152,7 +155,8 @@ impl AppSettings {
             quotas.join(", "),
             json_esc(&self.operating_mode),
             prios.join(", "),
-            rules.join(", ")
+            rules.join(", "),
+            self.manage_system_proxy
         )
     }
 
@@ -219,6 +223,9 @@ impl AppSettings {
                 }
             }
             s.data_quotas_mb = map;
+        }
+        if let Some(v) = find_bool(text, "manage_system_proxy") {
+            s.manage_system_proxy = v;
         }
         if let Some(v) = find_str(text, "operating_mode") {
             let mode = v.trim().to_ascii_lowercase();

@@ -2,6 +2,7 @@ pub mod binding;
 pub mod discovery;
 pub mod health;
 pub mod monitor;
+pub mod sys_proxy;
 pub mod win_bind;
 
 pub use binding::{

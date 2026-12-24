@@ -10,8 +10,19 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 pub enum CliCommand {
     Help,
-    Gui { port: u16, open_window: bool },
-    Proxy { http_port: u16, socks5_port: u16 },
+    Tray {
+        port: u16,
+        hide_console: bool,
+        open_popup: bool,
+    },
+    Gui {
+        port: u16,
+        open_window: bool,
+    },
+    Proxy {
+        http_port: u16,
+        socks5_port: u16,
+    },
     Adapters,
     Download(DownloadConfig),
     Benchmark(BenchmarkConfig),
@@ -19,14 +30,42 @@ pub enum CliCommand {
 
 pub fn parse_args(args: &[String]) -> LoomResult<CliCommand> {
     if args.len() < 2 {
-        // Double-clicking temporal-loom.exe launches the desktop UI automatically.
-        return Ok(CliCommand::Gui {
+        // Double-clicking temporal-loom.exe starts minimized in the Windows system tray.
+        return Ok(CliCommand::Tray {
             port: 47320,
-            open_window: true,
+            hide_console: true,
+            open_popup: false,
         });
     }
     match args[1].as_str() {
         "-h" | "--help" | "help" => Ok(CliCommand::Help),
+        "tray" => {
+            let mut port = 47320u16;
+            let mut hide_console = true;
+            let mut open_popup = false;
+            let mut i = 2;
+            while i < args.len() {
+                match args[i].as_str() {
+                    "--port" => {
+                        let v = next_val(args, &mut i, "--port")?;
+                        port = v
+                            .parse()
+                            .map_err(|_| LoomError::Config(format!("Invalid --port: {v}")))?;
+                    }
+                    "--show-console" => hide_console = false,
+                    "--open-popup" => open_popup = true,
+                    other => {
+                        return Err(LoomError::Config(format!("Unknown tray option: {other}")));
+                    }
+                }
+                i += 1;
+            }
+            Ok(CliCommand::Tray {
+                port,
+                hide_console,
+                open_popup,
+            })
+        }
         "gui" | "ui" | "app" => {
             let mut port = 47320u16;
             let mut open_window = true;
@@ -359,8 +398,9 @@ pub fn print_usage() {
     println!("{APP_NAME} v{VERSION} — Multi-WAN Download Accelerator & Benchmark");
     println!();
     println!("USAGE:");
-    println!("  temporal-loom                            Launch Windows desktop app UI");
-    println!("  temporal-loom gui [--port P] [--no-open] Launch desktop app UI");
+    println!("  temporal-loom                            Start minimized in Windows system tray");
+    println!("  temporal-loom tray [--port P] [--open-popup] [--show-console]");
+    println!("  temporal-loom gui [--port P] [--no-open] Open advanced dashboard directly");
     println!("  temporal-loom proxy [--http-port P] [--socks5-port P]");
     println!("  temporal-loom <URL> <OUTPUT_FILE> [OPTIONS]");
     println!("  temporal-loom download <URL> <OUTPUT_FILE> [OPTIONS]");

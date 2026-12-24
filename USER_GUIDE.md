@@ -4,10 +4,16 @@ Welcome! You do **not** need programming or networking knowledge to use Temporal
 
 ## 1. Install or Run (No Admin Rights Needed)
 
-### Option A — Portable (No Installation)
+### Option A — Portable (Starts in System Tray)
 1. Double-click **`Start Temporal Loom.bat`** (or **`temporal-loom.exe`**).
-2. A dark-mode desktop window will open automatically. Leave the small console window open while using the app.
-3. Press `Ctrl+C` in the console window to stop cleanly (press twice to force exit).
+2. Temporal Loom starts quietly in the **Windows system tray** (bottom-right taskbar area, near the clock — click `^` if hidden).
+3. **Left-click** the Temporal Loom icon to open the compact control popup:
+   - Live combined Download / Upload speeds and each connection's health/status
+   - **Start / Stop**, **Mode** (`Balanced` / `Gaming` / `Failover`), and **Automatic / Manual** adapter toggles
+   - **Manage Windows system proxy** (opt-in: routes Chrome, Edge, Windows Store & proxy-aware apps across your links and restores your exact previous Windows proxy settings automatically on Stop, Quit, or restart)
+   - **Start with Windows** (opt-in, off by default)
+   - **Advanced Dashboard** button (opens full graphs, Download Manager, flow log, settings, logs, and Relay Bonding info)
+4. **Right-click** the tray icon for quick controls or **Quit (Restores Windows Proxy)**.
 
 ### Option B — Per-User Windows Installer
 1. Double-click **`Install Temporal Loom.bat`**.

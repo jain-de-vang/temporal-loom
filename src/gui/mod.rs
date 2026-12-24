@@ -25,6 +25,7 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 const INDEX_HTML: &str = include_str!("index.html");
+const POPUP_HTML: &str = include_str!("popup.html");
 const ADAPTER_SPARK_LEN: usize = 30;
 
 fn now_secs() -> u64 {
@@ -117,6 +118,7 @@ pub struct AppState {
     logs: LogBuffer,
     last_io: Arc<Mutex<(Instant, HashMap<String, AdapterIoBytes>)>>,
     tick_counter: Arc<Mutex<u64>>,
+    base_url: Arc<RwLock<String>>,
 }
 
 impl AppState {
@@ -142,6 +144,7 @@ impl AppState {
             logs,
             last_io: Arc::new(Mutex::new((Instant::now(), HashMap::new()))),
             tick_counter: Arc::new(Mutex::new(0)),
+            base_url: Arc::new(RwLock::new("http://127.0.0.1:47320/".to_string())),
         }
     }
 
@@ -328,10 +331,68 @@ impl AppState {
         self.proxy.update_adapters(choices);
     }
 
-    fn toggle_proxy(&self) -> LoomResult<bool> {
+    pub fn is_proxy_running(&self) -> bool {
+        self.proxy_rt.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn is_system_proxy_active(&self) -> bool {
+        let port = self.settings.read().unwrap().http_proxy_port;
+        crate::net::sys_proxy::is_system_proxy_active_for(&format!("127.0.0.1:{port}"))
+    }
+
+    pub fn operating_mode(&self) -> String {
+        self.settings.read().unwrap().operating_mode.clone()
+    }
+
+    pub fn set_operating_mode(&self, mode: ProxyMode) {
+        {
+            let mut s = self.settings.write().unwrap();
+            s.operating_mode = mode.as_str().to_string();
+            let _ = s.save_default();
+        }
+        self.logs.info(
+            "mode",
+            format!("Switched operating mode to {}", mode.as_str()),
+        );
+        self.sync_proxy_choices();
+    }
+
+    pub fn set_system_proxy_enabled(&self, enabled: bool) -> LoomResult<bool> {
+        let port = self.settings.read().unwrap().http_proxy_port;
+        let http_addr = format!("127.0.0.1:{port}");
+        if enabled {
+            if !self.is_proxy_running() {
+                let _ = self.toggle_proxy()?;
+            }
+            crate::net::sys_proxy::apply_system_proxy(&http_addr)?;
+            {
+                let mut s = self.settings.write().unwrap();
+                s.manage_system_proxy = true;
+                let _ = s.save_default();
+            }
+            self.logs.info(
+                "sys-proxy",
+                format!("Enabled reversible Windows HKCU proxy -> {http_addr}"),
+            );
+            Ok(true)
+        } else {
+            let _ = crate::net::sys_proxy::restore_system_proxy()?;
+            {
+                let mut s = self.settings.write().unwrap();
+                s.manage_system_proxy = false;
+                let _ = s.save_default();
+            }
+            self.logs
+                .info("sys-proxy", "Restored original Windows proxy settings");
+            Ok(false)
+        }
+    }
+
+    pub fn toggle_proxy(&self) -> LoomResult<bool> {
         let mut guard = self.proxy_rt.lock().unwrap();
         if let Some(rt) = guard.take() {
             let _ = rt.stop_tx.send(true);
+            let _ = crate::net::sys_proxy::restore_system_proxy();
             return Ok(false);
         }
         let settings = self.settings.read().unwrap().clone();
@@ -695,9 +756,11 @@ impl AppState {
                 f.status
             );
         }
+        let sys_proxy_active = crate::net::sys_proxy::is_system_proxy_active_for(&http_addr);
+        let autostart_enabled = crate::net::sys_proxy::is_autostart_enabled();
         let _ = write!(
             out,
-            "]}},\"settings\":{},\"logs\":[",
+            "]}},\"sys_proxy_active\":{sys_proxy_active},\"autostart_enabled\":{autostart_enabled},\"settings\":{},\"logs\":[",
             settings.to_json().trim()
         );
         for (i, l) in logs.iter().rev().take(80).enumerate() {
@@ -772,11 +835,10 @@ fn friendly_error(err: &LoomError) -> String {
     }
 }
 
-pub async fn run_desktop_app(
+pub async fn run_desktop_server(
     preferred_port: u16,
-    open_window: bool,
     mut cancel_rx: watch::Receiver<bool>,
-) -> LoomResult<()> {
+) -> LoomResult<(AppState, String, tokio::task::JoinHandle<()>)> {
     let listener = match TcpListener::bind(("127.0.0.1", preferred_port)).await {
         Ok(l) => l,
         Err(_) => TcpListener::bind(("127.0.0.1", 0)).await?,
@@ -785,6 +847,9 @@ pub async fn run_desktop_app(
     let url = format!("http://{addr}/");
 
     let state = AppState::new();
+    if let Ok(mut b) = state.base_url.write() {
+        *b = url.clone();
+    }
     state
         .logs
         .info("app", format!("Temporal Loom desktop UI started on {url}"));
@@ -799,38 +864,50 @@ pub async fn run_desktop_app(
         }
     });
 
+    let srv_state = state.clone();
+    let handle = tokio::spawn(async move {
+        loop {
+            if *cancel_rx.borrow() {
+                break;
+            }
+            let mut accept_fut = std::pin::pin!(listener.accept());
+            let mut cancel_fut = std::pin::pin!(wait_cancel(&mut cancel_rx));
+            let accepted = std::future::poll_fn(|cx| {
+                use std::task::Poll;
+                if let Poll::Ready(res) = accept_fut.as_mut().poll(cx) {
+                    return Poll::Ready(Some(res));
+                }
+                if cancel_fut.as_mut().poll(cx).is_ready() {
+                    return Poll::Ready(None);
+                }
+                Poll::Pending
+            })
+            .await;
+            let Some(Ok((stream, _))) = accepted else {
+                break;
+            };
+            let st = srv_state.clone();
+            tokio::spawn(async move {
+                let _ = handle_http(stream, st).await;
+            });
+        }
+    });
+
+    Ok((state, url, handle))
+}
+
+pub async fn run_desktop_app(
+    preferred_port: u16,
+    open_window: bool,
+    cancel_rx: watch::Receiver<bool>,
+) -> LoomResult<()> {
+    let (_state, url, handle) = run_desktop_server(preferred_port, cancel_rx).await?;
     println!("Temporal Loom v{VERSION} Desktop UI running at {url}");
     println!("Press Ctrl-C in this window to stop.");
-
     if open_window {
         launch_app_window(&url);
     }
-
-    loop {
-        if *cancel_rx.borrow() {
-            break;
-        }
-        let mut accept_fut = std::pin::pin!(listener.accept());
-        let mut cancel_fut = std::pin::pin!(wait_cancel(&mut cancel_rx));
-        let accepted = std::future::poll_fn(|cx| {
-            use std::task::Poll;
-            if let Poll::Ready(res) = accept_fut.as_mut().poll(cx) {
-                return Poll::Ready(Some(res));
-            }
-            if cancel_fut.as_mut().poll(cx).is_ready() {
-                return Poll::Ready(None);
-            }
-            Poll::Pending
-        })
-        .await;
-        let Some(Ok((stream, _))) = accepted else {
-            break;
-        };
-        let st = state.clone();
-        tokio::spawn(async move {
-            let _ = handle_http(stream, st).await;
-        });
-    }
+    let _ = handle.await;
     Ok(())
 }
 
@@ -845,7 +922,7 @@ async fn wait_cancel(rx: &mut watch::Receiver<bool>) {
     }
 }
 
-fn launch_app_window(url: &str) {
+pub fn launch_app_window(url: &str) {
     if !cfg!(windows) {
         return;
     }
@@ -858,6 +935,26 @@ fn launch_app_window(url: &str) {
             let _ = Command::new(edge)
                 .arg(format!("--app={url}"))
                 .arg("--window-size=1240,840")
+                .spawn();
+            return;
+        }
+    }
+    let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
+}
+
+pub fn launch_popup_window(url: &str) {
+    if !cfg!(windows) {
+        return;
+    }
+    let edge_paths = [
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
+    ];
+    for edge in edge_paths {
+        if Path::new(edge).exists() {
+            let _ = Command::new(edge)
+                .arg(format!("--app={url}"))
+                .arg("--window-size=380,535")
                 .spawn();
             return;
         }
@@ -929,6 +1026,71 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
                 INDEX_HTML,
             )
             .await
+        }
+        ("GET", "/popup") => {
+            write_resp(
+                &mut stream,
+                "200 OK",
+                "text/html; charset=utf-8",
+                POPUP_HTML,
+            )
+            .await
+        }
+        ("POST", "/api/open-dashboard") => {
+            let url = state.base_url.read().unwrap().clone();
+            launch_app_window(&url);
+            write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
+        }
+        ("POST", "/api/mode") => {
+            let m = extract_json_str(body, "mode").unwrap_or_default();
+            state.set_operating_mode(ProxyMode::from_str_lossy(&m));
+            write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
+        }
+        ("POST", "/api/auto-select") => {
+            let enabled = body.contains("\"enabled\":true");
+            {
+                let mut s = state.settings.write().unwrap();
+                s.auto_select_adapters = enabled;
+                if !enabled && s.enabled_adapter_ips.is_empty() {
+                    s.enabled_adapter_ips = state
+                        .adapters
+                        .read()
+                        .unwrap()
+                        .iter()
+                        .map(|a| a.adapter.ipv4.to_string())
+                        .collect();
+                }
+                let _ = s.save_default();
+            }
+            state.sync_proxy_choices();
+            write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
+        }
+        ("POST", "/api/system-proxy") => {
+            let want = body.contains("\"enabled\":true");
+            match state.set_system_proxy_enabled(want) {
+                Ok(active) => {
+                    let resp = format!("{{\"active\":{active}}}");
+                    write_resp(&mut stream, "200 OK", "application/json", &resp).await
+                }
+                Err(e) => {
+                    write_resp(&mut stream, "400 Bad Request", "text/plain", &e.to_string()).await
+                }
+            }
+        }
+        ("POST", "/api/autostart") => {
+            let want = body.contains("\"enabled\":true");
+            match crate::net::sys_proxy::set_autostart_enabled(want) {
+                Ok(()) => {
+                    let resp = format!(
+                        "{{\"enabled\":{}}}",
+                        crate::net::sys_proxy::is_autostart_enabled()
+                    );
+                    write_resp(&mut stream, "200 OK", "application/json", &resp).await
+                }
+                Err(e) => {
+                    write_resp(&mut stream, "400 Bad Request", "text/plain", &e.to_string()).await
+                }
+            }
         }
         ("GET", "/api/state") => {
             let json = state.state_json();

@@ -209,6 +209,7 @@ code{background:#0e1522;padding:2px 6px;border-radius:6px;font-size:12px;color:#
         </div>
       </div>
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:14px">
+        <button class="btn small" id="sysProxyDashBtn">Enable Windows System Proxy</button>
         <code id="proxyCmd">curl.exe -x http://127.0.0.1:8899 https://www.cloudflare.com/cdn-cgi/trace</code>
         <button class="btn small" id="copyProxyCmdBtn">Copy Test Command</button>
       </div>
@@ -437,6 +438,10 @@ async function poll(){
     $('httpAddrCode').textContent=httpAddr;
     $('socksAddrCode').textContent=d.proxy.socks5_addr||`127.0.0.1:${d.settings.socks5_proxy_port}`;
     $('proxyCmd').textContent=`curl.exe -x http://${httpAddr} https://www.cloudflare.com/cdn-cgi/trace`;
+    const spBtn=$('sysProxyDashBtn');
+    spBtn.textContent=d.sys_proxy_active?'Restore Windows Proxy (ON)':'Enable Windows System Proxy';
+    spBtn.className='btn small '+(d.sys_proxy_active?'good':'');
+    spBtn.dataset.active=d.sys_proxy_active?'1':'0';
     $('proxyConnSummary').textContent=`${d.proxy.active_connections} active · ${d.proxy.total_connections} total · ${d.proxy.total_failovers} failovers`;
     $('proxyTableBody').innerHTML=d.proxy.per_adapter.length?d.proxy.per_adapter.map(p=>
       `<tr><td>${esc(p.alias)}</td><td>${esc(p.ipv4)}</td><td>${esc(p.egress_ip||'—')}</td><td>${p.connections}</td><td>${fmtMiB(p.rx_bytes)}</td><td>${fmtMiB(p.tx_bytes)}</td><td>${p.failovers}</td><td><span class="badge ${p.cooling_down?'degraded':'healthy'}">${p.cooling_down?'Cooldown':'Ready'}</span></td></tr>`
@@ -478,6 +483,14 @@ async function toggleProxy(){
 }
 $('toggleProxyBtn').onclick=toggleProxy;
 $('proxyTabToggleBtn').onclick=toggleProxy;
+$('sysProxyDashBtn').onclick=async()=>{
+  const want=$('sysProxyDashBtn').dataset.active!=='1';
+  try{
+    const r=await api('/api/system-proxy',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({enabled:want})});
+    toast(r.active?'Windows proxy enabled (restored on Stop/Quit)':'Windows proxy restored');
+    poll();
+  }catch(e){toast('Proxy error: '+e.message);}
+};
 $('copyProxyCmdBtn').onclick=async()=>{
   try{await navigator.clipboard.writeText($('proxyCmd').textContent);toast('Copied test command');}catch{toast('Copy manually from the box');}
 };

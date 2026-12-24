@@ -2,7 +2,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 $root = Split-Path -Parent $MyInvocation.MyCommand.Path
 $dist = Join-Path $root 'dist\TemporalLoom-win64'
-$zip = Join-Path $root 'dist\TemporalLoom-v1.0.0-beta.2-win64.zip'
+$zip = Join-Path $root 'dist\TemporalLoom-v1.1.0-alpha.1-win64.zip'
 
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 if (Test-Path $zip) { Remove-Item -Force $zip }
@@ -17,7 +17,8 @@ $copyList = @(
   'install.ps1',
   'USER_GUIDE.md',
   'README.md',
-  'ARCHITECTURE.md'
+  'ARCHITECTURE.md',
+  'TRAFFIC_ARCHITECTURE.md'
 )
 foreach ($rel in $copyList) {
   Copy-Item (Join-Path $root $rel) $dist

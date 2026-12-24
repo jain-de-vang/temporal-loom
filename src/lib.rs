@@ -11,3 +11,4 @@ pub mod platform;
 pub mod proxy;
 pub mod settings;
 pub mod storage;
+pub mod tray;

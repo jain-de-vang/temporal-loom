@@ -35,9 +35,9 @@ $targets = @(
 foreach ($lnkPath in $targets) {
   $lnk = $shell.CreateShortcut($lnkPath)
   $lnk.TargetPath = $exe
-  $lnk.Arguments = 'gui'
+  $lnk.Arguments = 'tray'
   $lnk.WorkingDirectory = $dest
-  $lnk.Description = 'Temporal Loom Multi-WAN Internet Manager'
+  $lnk.Description = 'Temporal Loom — Background Multi-WAN Manager (System Tray)'
   $lnk.Save()
 }
 

@@ -1245,3 +1245,57 @@ fn proxy_modes_gaming_failover_and_domain_rules() {
     assert_eq!(r[0].alias, "WiFi");
     assert_eq!(r[1].alias, "Jio");
 }
+
+#[test]
+fn sys_proxy_backup_round_trip_and_tray_cli_parsing() {
+    use temporal_loom::net::sys_proxy::{DEFAULT_PROXY_BYPASS, ProxyBackup};
+
+    let b = ProxyBackup {
+        had_proxy_enable: true,
+        proxy_enable: 0,
+        proxy_server: Some("corp.proxy:8080".into()),
+        proxy_override: None,
+        applied_server: "127.0.0.1:8899".into(),
+    };
+    let loaded = ProxyBackup::from_json(&b.to_json()).expect("parse backup json");
+    assert_eq!(loaded, b);
+    assert!(DEFAULT_PROXY_BYPASS.contains("<local>"));
+    assert!(DEFAULT_PROXY_BYPASS.contains("127.*"));
+    assert!(DEFAULT_PROXY_BYPASS.contains("192.168.*"));
+
+    // Default invocation (no args) starts minimized in the Windows system tray.
+    match parse_args(&["temporal-loom.exe".into()]).unwrap() {
+        CliCommand::Tray {
+            port,
+            hide_console,
+            open_popup,
+        } => {
+            assert_eq!(port, 47320);
+            assert!(hide_console);
+            assert!(!open_popup);
+        }
+        other => panic!("expected Tray default, got {other:?}"),
+    }
+
+    match parse_args(&[
+        "tl".into(),
+        "tray".into(),
+        "--port".into(),
+        "47399".into(),
+        "--open-popup".into(),
+        "--show-console".into(),
+    ])
+    .unwrap()
+    {
+        CliCommand::Tray {
+            port,
+            hide_console,
+            open_popup,
+        } => {
+            assert_eq!(port, 47399);
+            assert!(!hide_console);
+            assert!(open_popup);
+        }
+        other => panic!("expected Tray explicit, got {other:?}"),
+    }
+}

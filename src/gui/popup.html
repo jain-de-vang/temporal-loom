@@ -1,0 +1,205 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Temporal Loom</title>
+<style>
+:root{
+  --bg:#0d121d;--panel:#151d2d;--panel-2:#1b263b;--border:#273552;
+  --text:#eaf0ff;--muted:#93a5c6;--accent:#4da3ff;--accent-2:#2dd4bf;
+  --ok:#22c55e;--warn:#f59e0b;--bad:#ef4444;
+  font-family:"Segoe UI Variable","Segoe UI",system-ui,sans-serif;
+}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--text);padding:14px;font-size:13px;user-select:none}
+.head{display:flex;align-items:center;justify-content:space-between;margin-bottom:12px}
+.brand{display:flex;align-items:center;gap:9px}
+.logo{width:28px;height:28px;border-radius:8px;background:linear-gradient(135deg,var(--accent),var(--accent-2));display:grid;place-items:center;font-weight:800;font-size:12px;color:#07101c}
+.brand h1{font-size:14px;margin:0}.brand small{display:block;font-size:10.5px;color:var(--muted)}
+.badge{display:inline-flex;align-items:center;gap:5px;padding:3px 8px;border-radius:999px;font-size:10.5px;font-weight:600}
+.badge.ok{background:rgba(34,197,94,.16);color:#86efac}
+.badge.warn{background:rgba(245,158,11,.18);color:#fde68a}
+.badge.idle{background:rgba(147,165,198,.14);color:var(--muted)}
+.dot{width:6px;height:6px;border-radius:50%;background:currentColor}
+.speeds{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:12px}
+.kpi{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:10px 12px}
+.kpi label{font-size:10px;text-transform:uppercase;color:var(--muted);letter-spacing:.4px}
+.kpi .val{font-size:18px;font-weight:700;margin-top:2px}
+.kpi .sub{font-size:10.5px;color:var(--muted)}
+.section-label{font-size:10.5px;text-transform:uppercase;color:var(--muted);letter-spacing:.4px;margin:10px 0 6px}
+.ad-list{display:flex;flex-direction:column;gap:6px;max-height:142px;overflow-y:auto}
+.ad{background:var(--panel);border:1px solid var(--border);border-radius:10px;padding:8px 10px;display:flex;align-items:center;justify-content:space-between;gap:8px}
+.ad-name{font-weight:600;font-size:12.5px;display:flex;align-items:center;gap:6px}
+.ad-sub{font-size:10.5px;color:var(--muted);margin-top:2px}
+.ad-dot{width:7px;height:7px;border-radius:50%;background:var(--ok)}
+.ad-dot.fair{background:var(--warn)}.ad-dot.offline,.ad-dot.degraded{background:var(--bad)}
+.toggle-mini{border:1px solid var(--border);background:var(--panel-2);color:var(--text);padding:4px 8px;border-radius:7px;font-size:10.5px;font-weight:600;cursor:pointer}
+.toggle-mini.on{border-color:rgba(34,197,94,.45);background:rgba(34,197,94,.16);color:#bbf7d0}
+.controls{background:var(--panel);border:1px solid var(--border);border-radius:11px;padding:10px;margin-top:10px;display:flex;flex-direction:column;gap:8px}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px;font-size:12px}
+select{background:var(--panel-2);color:var(--text);border:1px solid var(--border);border-radius:7px;padding:4px 7px;font-size:11.5px;outline:none}
+.btn-row{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+.btn{border:1px solid var(--border);background:var(--panel-2);color:var(--text);padding:8px 10px;border-radius:9px;font-size:12px;font-weight:600;cursor:pointer}
+.btn:hover{border-color:var(--accent)}
+.btn.primary{background:linear-gradient(135deg,var(--accent),#2f80ed);border-color:transparent;color:#fff}
+.btn.stop{background:rgba(239,68,68,.18);border-color:rgba(239,68,68,.45);color:#fecaca}
+.note{font-size:10px;color:var(--muted);line-height:1.4;margin-top:9px;text-align:center}
+.toast{position:fixed;bottom:10px;left:50%;transform:translateX(-50%);background:#1c2942;border:1px solid var(--accent);padding:6px 12px;border-radius:8px;font-size:11px;opacity:0;pointer-events:none;transition:.2s}
+.toast.show{opacity:1}
+</style>
+</head>
+<body>
+<div class="head">
+  <div class="brand">
+    <div class="logo">TL</div>
+    <div><h1>Temporal Loom</h1><small id="subTxt">Multi-WAN Manager</small></div>
+  </div>
+  <span id="statusBadge" class="badge idle"><span class="dot"></span>Idle</span>
+</div>
+
+<div class="speeds">
+  <div class="kpi"><label>Combined Down</label><div class="val" id="rxVal">0.00 MB/s</div><div class="sub" id="rxMbps">0.00 Mbps</div></div>
+  <div class="kpi"><label>Combined Up</label><div class="val" id="txVal">0.00 MB/s</div><div class="sub" id="txMbps">0.00 Mbps</div></div>
+</div>
+
+<div class="section-label">Connections (<span id="connCount">0</span>)</div>
+<div class="ad-list" id="adList"></div>
+
+<div class="controls">
+  <div class="row">
+    <span>Mode</span>
+    <select id="modeSel">
+      <option value="balanced">Balanced (Multi-WAN)</option>
+      <option value="gaming">Gaming (Low Latency)</option>
+      <option value="failover">Failover Priority</option>
+    </select>
+  </div>
+  <div class="row">
+    <label for="autoChk">Automatic adapter selection</label>
+    <input id="autoChk" type="checkbox" />
+  </div>
+  <div class="row">
+    <label for="sysProxyChk" title="Routes Chrome, Edge, Windows Store and proxy-aware apps through Temporal Loom (restored automatically on Stop/Quit)">Manage Windows system proxy</label>
+    <input id="sysProxyChk" type="checkbox" />
+  </div>
+  <div class="row">
+    <label for="autostartChk">Start with Windows</label>
+    <input id="autostartChk" type="checkbox" />
+  </div>
+</div>
+
+<div class="btn-row">
+  <button class="btn primary" id="startBtn">Start</button>
+  <button class="btn" id="dashBtn">Advanced Dashboard</button>
+</div>
+<div class="note" id="honestNote">Load-balances separate connections across healthy adapters. True single-stream bonding requires a remote relay.</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+const fmt = b => (b/1048576).toFixed(2)+' MB/s';
+const mbps = b => ((b*8)/1e6).toFixed(2)+' Mbps';
+const esc = s => String(s??'').replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+let loaded = false;
+
+function toast(m){const t=$('toast');t.textContent=m;t.classList.add('show');setTimeout(()=>t.classList.remove('show'),2000);}
+async function api(url,body){
+  const r = await fetch(url,{method:'POST',headers:{'Content-Type':'application/json'},body:body?JSON.stringify(body):undefined});
+  if(!r.ok) throw new Error(await r.text());
+  return r.json();
+}
+
+async function poll(){
+  try{
+    const d = await (await fetch('/api/state')).json();
+    $('subTxt').textContent = 'v'+d.version + (d.sys_proxy_active ? ' · System Proxy ON' : '');
+    const running = d.proxy.running;
+    const badge = $('statusBadge');
+    if(running && d.sys_proxy_active){
+      badge.className='badge ok'; badge.innerHTML='<span class="dot"></span>Managing Windows';
+    } else if(running){
+      badge.className='badge warn'; badge.innerHTML='<span class="dot"></span>Proxy Ready';
+    } else {
+      badge.className='badge idle'; badge.innerHTML='<span class="dot"></span>Monitoring';
+    }
+    const sb = $('startBtn');
+    sb.textContent = running ? 'Stop' : 'Start';
+    sb.className = 'btn ' + (running ? 'stop' : 'primary');
+
+    $('rxVal').textContent = fmt(d.total_rx_bps);
+    $('rxMbps').textContent = mbps(d.total_rx_bps);
+    $('txVal').textContent = fmt(d.total_tx_bps);
+    $('txMbps').textContent = mbps(d.total_tx_bps);
+
+    const enabled = d.adapters.filter(a=>a.enabled && a.status!=='Offline').length;
+    $('connCount').textContent = `${enabled}/${d.adapters.length} active`;
+    $('adList').innerHTML = d.adapters.map(a=>{
+      const cls = a.status==='Healthy'?'':a.status==='Fair'?'fair':'offline';
+      const rtt = a.rtt_ms!=null ? `${a.rtt_ms.toFixed(0)}ms` : '—';
+      return `<div class="ad">
+        <div>
+          <div class="ad-name"><span class="ad-dot ${cls}"></span>${esc(a.alias)}</div>
+          <div class="ad-sub">↓${fmt(a.rx_bps)} · ↑${fmt(a.tx_bps)} · ${rtt} · ${a.stability}%</div>
+        </div>
+        <button class="toggle-mini ${a.enabled?'on':''}" onclick="toggleAd('${esc(a.ipv4)}',${!a.enabled})">${a.enabled?'ON':'OFF'}</button>
+      </div>`;
+    }).join('') || '<div class="ad"><span class="ad-sub">No active adapters detected</span></div>';
+
+    if(!loaded){
+      $('modeSel').value = d.settings.operating_mode || 'balanced';
+      $('autoChk').checked = !!d.settings.auto_select_adapters;
+      $('sysProxyChk').checked = !!d.sys_proxy_active;
+      $('autostartChk').checked = !!d.autostart_enabled;
+      loaded = true;
+    } else {
+      $('sysProxyChk').checked = !!d.sys_proxy_active;
+    }
+  }catch{
+    $('statusBadge').className='badge idle';
+    $('statusBadge').innerHTML='<span class="dot"></span>Offline';
+  }
+}
+
+window.toggleAd = async (ip,enabled)=>{
+  try{ await api('/api/adapters/toggle',{ip,enabled}); loaded=false; poll(); }
+  catch(e){ toast(e.message); }
+};
+$('startBtn').onclick = async ()=>{
+  try{
+    const r = await api('/api/proxy/toggle');
+    toast(r.running ? 'Multi-WAN active' : 'Stopped (proxy restored)');
+    poll();
+  }catch(e){ toast(e.message); }
+};
+$('dashBtn').onclick = async ()=>{
+  try{ await api('/api/open-dashboard'); }catch{}
+};
+$('modeSel').onchange = async ()=>{
+  try{ await api('/api/mode',{mode:$('modeSel').value}); toast('Mode updated'); poll(); }
+  catch(e){ toast(e.message); }
+};
+$('autoChk').onchange = async ()=>{
+  try{ await api('/api/auto-select',{enabled:$('autoChk').checked}); toast('Selection updated'); poll(); }
+  catch(e){ toast(e.message); }
+};
+$('sysProxyChk').onchange = async ()=>{
+  try{
+    const want = $('sysProxyChk').checked;
+    const r = await api('/api/system-proxy',{enabled:want});
+    toast(r.active ? 'Windows proxy enabled (reversible)' : 'Windows proxy restored');
+    poll();
+  }catch(e){ $('sysProxyChk').checked = !$('sysProxyChk').checked; toast(e.message); }
+};
+$('autostartChk').onchange = async ()=>{
+  try{
+    const r = await api('/api/autostart',{enabled:$('autostartChk').checked});
+    toast(r.enabled ? 'Will start with Windows' : 'Startup disabled');
+  }catch(e){ $('autostartChk').checked = !$('autostartChk').checked; toast(e.message); }
+};
+
+poll();
+setInterval(poll, 1200);
+</script>
+</body>
+</html>

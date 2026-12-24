@@ -72,12 +72,33 @@ fn main() -> ExitCode {
         }
     };
 
+    // Crash safety: if a prior session exited abruptly while managing the Windows HKCU proxy,
+    // restore the user's exact original proxy settings before starting.
+    if temporal_loom::net::sys_proxy::recover_stale_proxy_if_needed() {
+        eprintln!("Recovered and restored previous Windows proxy settings from last session.");
+    }
+
     let (cancel_tx, cancel_rx) = watch::channel(false);
+    let tray_cancel_tx = cancel_tx.clone();
     install_ctrl_c_handler(cancel_tx);
 
     let result: LoomResult<()> = runtime.block_on(async move {
         match command {
             CliCommand::Help => Ok(()),
+            CliCommand::Tray {
+                port,
+                hide_console,
+                open_popup,
+            } => {
+                temporal_loom::tray::run_tray_app(
+                    port,
+                    hide_console,
+                    open_popup,
+                    tray_cancel_tx,
+                    cancel_rx,
+                )
+                .await
+            }
             CliCommand::Gui { port, open_window } => {
                 temporal_loom::gui::run_desktop_app(port, open_window, cancel_rx).await
             }
@@ -210,6 +231,7 @@ fn main() -> ExitCode {
         }
     });
 
+    let _ = temporal_loom::net::sys_proxy::restore_system_proxy();
     match result {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
