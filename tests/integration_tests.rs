@@ -49,6 +49,7 @@ fn loopback_adapter(alias: &str) -> NetworkAdapter {
         alias: alias.to_string(),
         description: "Loopback test adapter".to_string(),
         ipv4: IpAddr::V4(Ipv4Addr::LOCALHOST),
+        ipv6_addrs: Vec::new(),
         gateway: None,
         route_metric: Some(1),
         prefix_len: Some(8),
@@ -698,6 +699,7 @@ fn integration_full_fault_matrix() {
             alias: "Dead".into(),
             description: "Unbindable".into(),
             ipv4: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            ipv6_addrs: Vec::new(),
             gateway: None,
             route_metric: Some(500),
             prefix_len: Some(24),
@@ -927,6 +929,7 @@ fn proxy_http_connect_and_socks5_with_automatic_failover() {
             alias: "Dead".into(),
             description: "Unbindable".into(),
             ipv4: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 1)),
+            ipv6_addrs: Vec::new(),
             gateway: None,
             route_metric: Some(500),
             prefix_len: Some(24),
@@ -938,11 +941,15 @@ fn proxy_http_connect_and_socks5_with_automatic_failover() {
                 adapter: dead,
                 egress_ip: None,
                 weight: 1,
+                priority: 10,
+                rtt_ms: None,
             },
             ProxyAdapterChoice {
                 adapter: loopback_adapter("Healthy"),
                 egress_ip: Some("127.0.0.1".into()),
                 weight: 1,
+                priority: 10,
+                rtt_ms: Some(1.0),
             },
         ]);
 
@@ -1170,4 +1177,71 @@ fn adapter_client_without_if_index_falls_back_to_local_address() {
             build_adapter_client(&ad, Duration::from_secs(3), Duration::from_secs(3), 2).unwrap();
         assert_eq!(bound.strategy.as_str(), "local_address");
     });
+}
+
+#[test]
+fn ipv6_filtering_and_ipconfig_ipv6_parsing() {
+    use std::net::Ipv6Addr;
+    use temporal_loom::net::is_usable_ipv6;
+
+    assert!(!is_usable_ipv6(Ipv6Addr::LOCALHOST));
+    assert!(!is_usable_ipv6(Ipv6Addr::UNSPECIFIED));
+    assert!(!is_usable_ipv6("fe80::1".parse().unwrap()));
+    assert!(!is_usable_ipv6("ff02::1".parse().unwrap()));
+    assert!(is_usable_ipv6("2409:40c2:1234::1".parse().unwrap()));
+
+    let parsed = parse_ipconfig_all(
+        "Wireless LAN adapter Wi-Fi:\n   IPv4 Address. . . . . . . . . . . : 192.168.10.5(Preferred)\n   IPv6 Address. . . . . . . . . . . : 2409:40c2:1234::1(Preferred)\n   Link-local IPv6 Address . . . . . : fe80::1%4(Preferred)\n   Default Gateway . . . . . . . . . : 192.168.10.1\n",
+    );
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].ipv6_addrs.len(), 1);
+    assert_eq!(parsed[0].ipv6_addrs[0].to_string(), "2409:40c2:1234::1");
+}
+
+#[test]
+fn proxy_modes_gaming_failover_and_domain_rules() {
+    use temporal_loom::logs::LogBuffer;
+    use temporal_loom::proxy::{MultiWanProxy, ProxyAdapterChoice, ProxyDomainRule, ProxyMode};
+
+    let mut a = loopback_adapter("Jio");
+    a.ipv4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let mut b = loopback_adapter("WiFi");
+    b.ipv4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+
+    let proxy = MultiWanProxy::new(Duration::from_secs(2), LogBuffer::new());
+    proxy.update_adapters(vec![
+        ProxyAdapterChoice {
+            adapter: a,
+            egress_ip: Some("1.1.1.1".into()),
+            weight: 1,
+            priority: 1,
+            rtt_ms: Some(120.0),
+        },
+        ProxyAdapterChoice {
+            adapter: b,
+            egress_ip: Some("2.2.2.2".into()),
+            weight: 1,
+            priority: 5,
+            rtt_ms: Some(25.0),
+        },
+    ]);
+
+    // Gaming mode picks lowest RTT (WiFi = 25 ms).
+    proxy.set_mode(ProxyMode::Gaming);
+    let g = proxy.preview_route_order("game.example.com");
+    assert_eq!(g[0].alias, "WiFi");
+
+    // Failover mode picks lowest priority number (Jio = P1).
+    proxy.set_mode(ProxyMode::Failover);
+    let f = proxy.preview_route_order("work.example.com");
+    assert_eq!(f[0].alias, "Jio");
+
+    // Domain rule pins matching host regardless of mode, keeping failover fallback second.
+    proxy.set_domain_rules(vec![ProxyDomainRule {
+        pattern: "*.github.com".into(),
+        adapter_ip: "192.168.1.2".into(),
+    }]);
+    let r = proxy.preview_route_order("api.github.com");
+    assert_eq!(r[0].alias, "WiFi");
+    assert_eq!(r[1].alias, "Jio");
 }

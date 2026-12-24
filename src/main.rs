@@ -103,6 +103,8 @@ fn main() -> ExitCode {
                             adapter: c.adapter,
                             egress_ip: c.egress_ip,
                             weight: 1,
+                            priority: 10,
+                            rtt_ms: Some(c.latency_ms as f64),
                         }
                     })
                     .collect();
@@ -127,42 +129,72 @@ fn main() -> ExitCode {
             }
             CliCommand::Adapters => {
                 println!("{APP_NAME} v{VERSION} — Detected Network Adapters");
-                let adapters = discover_adapters();
-                if adapters.is_empty() {
-                    println!("No usable IPv4 network adapters found.");
-                    return Ok(());
+                let all = temporal_loom::net::discover_all_adapters();
+                let up: Vec<_> = all.iter().filter(|a| a.is_up).cloned().collect();
+                let down: Vec<_> = all.iter().filter(|a| !a.is_up).cloned().collect();
+                if up.is_empty() {
+                    println!("No usable connected IPv4 network adapters found.");
+                } else {
+                    let checks = check_connectivity_all(&up, Duration::from_secs(6)).await;
+                    for c in checks {
+                        let gw = c
+                            .adapter
+                            .gateway
+                            .map(|g| g.to_string())
+                            .unwrap_or_else(|| "none".into());
+                        let metric = c
+                            .adapter
+                            .route_metric
+                            .map(|m| m.to_string())
+                            .unwrap_or_else(|| "n/a".into());
+                        let status = if c.online { "ONLINE" } else { "OFFLINE" };
+                        let egress = match (&c.egress_ip, &c.colo) {
+                            (Some(ip), Some(colo)) => format!("{ip} ({colo})"),
+                            (Some(ip), None) => ip.clone(),
+                            _ => "-".into(),
+                        };
+                        let v6 = if c.adapter.ipv6_addrs.is_empty() {
+                            String::new()
+                        } else {
+                            format!(
+                                " | ipv6={}",
+                                c.adapter
+                                    .ipv6_addrs
+                                    .iter()
+                                    .map(|a| a.to_string())
+                                    .collect::<Vec<_>>()
+                                    .join(",")
+                            )
+                        };
+                        let unicast_if = match temporal_loom::net::probe_unicast_if_supported(
+                            c.adapter.ipv4,
+                            c.adapter.if_index,
+                        ) {
+                            Ok(true) => {
+                                format!("IP_UNICAST_IF(idx={})", c.adapter.if_index.unwrap_or(0))
+                            }
+                            Ok(false) => "bind-only".into(),
+                            Err(e) => format!("IP_UNICAST_IF-err({e})"),
+                        };
+                        println!(
+                            "  [{status}] {} | gw={gw} metric={metric} | {unicast_if} | egress={egress} | {} ms{v6}",
+                            c.adapter.display_name(),
+                            c.latency_ms
+                        );
+                    }
                 }
-                let checks = check_connectivity_all(&adapters, Duration::from_secs(6)).await;
-                for c in checks {
-                    let gw = c
-                        .adapter
-                        .gateway
-                        .map(|g| g.to_string())
-                        .unwrap_or_else(|| "none".into());
-                    let metric = c
-                        .adapter
-                        .route_metric
-                        .map(|m| m.to_string())
-                        .unwrap_or_else(|| "n/a".into());
-                    let status = if c.online { "ONLINE" } else { "OFFLINE" };
-                    let egress = match (&c.egress_ip, &c.colo) {
-                        (Some(ip), Some(colo)) => format!("{ip} ({colo})"),
-                        (Some(ip), None) => ip.clone(),
-                        _ => "-".into(),
-                    };
-                    let unicast_if = match temporal_loom::net::probe_unicast_if_supported(
-                        c.adapter.ipv4,
-                        c.adapter.if_index,
-                    ) {
-                        Ok(true) => format!("IP_UNICAST_IF(idx={})", c.adapter.if_index.unwrap_or(0)),
-                        Ok(false) => "bind-only".into(),
-                        Err(e) => format!("IP_UNICAST_IF-err({e})"),
-                    };
-                    println!(
-                        "  [{status}] {} | gw={gw} metric={metric} | {unicast_if} | egress={egress} | {} ms",
-                        c.adapter.display_name(),
-                        c.latency_ms
-                    );
+                if !down.is_empty() {
+                    println!("\nDisconnected adapters ({}):", down.len());
+                    for d in down {
+                        println!(
+                            "  [DISC]   {} (idx={}) — {}",
+                            d.short_label(),
+                            d.if_index
+                                .map(|i| i.to_string())
+                                .unwrap_or_else(|| "n/a".into()),
+                            d.description
+                        );
+                    }
                 }
                 Ok(())
             }

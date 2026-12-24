@@ -1,4 +1,5 @@
-use std::net::{IpAddr, Ipv4Addr};
+use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::process::Command;
 
 #[derive(Debug, Clone)]
@@ -7,6 +8,7 @@ pub struct NetworkAdapter {
     pub alias: String,
     pub description: String,
     pub ipv4: IpAddr,
+    pub ipv6_addrs: Vec<IpAddr>,
     pub gateway: Option<IpAddr>,
     pub route_metric: Option<u32>,
     pub prefix_len: Option<u8>,
@@ -35,16 +37,40 @@ pub fn is_usable_ipv4(ip: Ipv4Addr) -> bool {
     !ip.is_loopback() && !ip.is_unspecified() && !ip.is_multicast() && !ip.is_link_local()
 }
 
-/// Discovers active IPv4 network adapters on Windows (supports unlimited adapters).
-/// Uses structured PowerShell NetTCPIP cmdlets first (locale-independent), falling back
-/// to `ipconfig /all` parsing when CIM queries are restricted.
+pub fn is_usable_ipv6(ip: Ipv6Addr) -> bool {
+    // Exclude loopback (::1), unspecified (::), multicast (ff00::/8), and link-local (fe80::/10).
+    let first_seg = ip.segments()[0];
+    let is_link_local = (first_seg & 0xffc0) == 0xfe80;
+    let is_multicast = (first_seg & 0xff00) == 0xff00;
+    !ip.is_loopback() && !ip.is_unspecified() && !is_link_local && !is_multicast
+}
+
+/// Discovers active, connected IPv4 network adapters on Windows (supports unlimited adapters),
+/// enriched with usable IPv6 addresses when present.
 pub fn discover_adapters() -> Vec<NetworkAdapter> {
     if !cfg!(windows) {
         return Vec::new();
     }
-    let structured = discover_via_powershell();
+    let structured = discover_via_powershell(false);
     if !structured.is_empty() {
         return dedupe_and_sort(structured);
+    }
+    dedupe_and_sort(discover_via_ipconfig())
+}
+
+/// Discovers both connected (`is_up: true`) and disconnected (`is_up: false`) hardware/network
+/// adapters on Windows for inspection and desktop UI status display.
+pub fn discover_all_adapters() -> Vec<NetworkAdapter> {
+    if !cfg!(windows) {
+        return Vec::new();
+    }
+    let structured = discover_via_powershell(true);
+    if !structured.is_empty() {
+        let mut up: Vec<NetworkAdapter> = structured.iter().filter(|a| a.is_up).cloned().collect();
+        let down: Vec<NetworkAdapter> = structured.into_iter().filter(|a| !a.is_up).collect();
+        up = dedupe_and_sort(up);
+        up.extend(down);
+        return up;
     }
     dedupe_and_sort(discover_via_ipconfig())
 }
@@ -67,7 +93,7 @@ fn dedupe_and_sort(mut adapters: Vec<NetworkAdapter>) -> Vec<NetworkAdapter> {
     adapters
 }
 
-fn discover_via_powershell() -> Vec<NetworkAdapter> {
+fn discover_via_powershell(include_disconnected: bool) -> Vec<NetworkAdapter> {
     let script = r#"
 $ErrorActionPreference = 'SilentlyContinue'
 $routes = @{}
@@ -78,17 +104,30 @@ Get-NetRoute -AddressFamily IPv4 -DestinationPrefix '0.0.0.0/0' | ForEach-Object
         $routes[$idx] = @{ Gw = $_.NextHop; Metric = $m }
     }
 }
+$v6 = @{}
+Get-NetIPAddress -AddressFamily IPv6 | Where-Object { $_.AddressState -eq 'Preferred' } | ForEach-Object {
+    $idx = $_.InterfaceIndex
+    if (-not $v6.ContainsKey($idx)) { $v6[$idx] = @() }
+    $v6[$idx] += $_.IPAddress
+}
 $adapters = @{}
 Get-NetAdapter | ForEach-Object {
-    $adapters[$_.ifIndex] = @{ Desc = $_.InterfaceDescription; Status = $_.Status }
+    $adapters[$_.ifIndex] = @{ Alias = $_.Name; Desc = $_.InterfaceDescription; Status = $_.Status }
 }
+$seenUp = @{}
 Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Preferred' } | ForEach-Object {
     $idx = $_.InterfaceIndex
     $gw = if ($routes.ContainsKey($idx)) { $routes[$idx].Gw } else { '' }
     $metric = if ($routes.ContainsKey($idx)) { $routes[$idx].Metric } else { '' }
     $desc = if ($adapters.ContainsKey($idx)) { $adapters[$idx].Desc } else { '' }
     $status = if ($adapters.ContainsKey($idx)) { $adapters[$idx].Status } else { 'Up' }
-    Write-Output "$idx|$($_.InterfaceAlias)|$desc|$($_.IPAddress)|$gw|$metric|$($_.PrefixLength)|$status"
+    $v6list = if ($v6.ContainsKey($idx)) { ($v6[$idx] -join ',') } else { '' }
+    if ($status -eq 'Up') { $seenUp[$idx] = $true }
+    Write-Output "A|$idx|$($_.InterfaceAlias)|$desc|$($_.IPAddress)|$gw|$metric|$($_.PrefixLength)|$status|$v6list"
+}
+Get-NetAdapter | Where-Object { $_.Status -ne 'Up' } | ForEach-Object {
+    $idx = $_.ifIndex
+    Write-Output "D|$idx|$($_.Name)|$($_.InterfaceDescription)|0.0.0.0|||0|$($_.Status)|"
 }
 "#;
     let output = match Command::new("powershell")
@@ -100,29 +139,69 @@ Get-NetIPAddress -AddressFamily IPv4 | Where-Object { $_.AddressState -eq 'Prefe
     };
 
     let mut result = Vec::new();
+    let mut v6_seen: HashMap<u32, Vec<IpAddr>> = HashMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let parts: Vec<&str> = line.trim().split('|').collect();
-        if parts.len() < 8 {
+        if parts.len() < 10 {
             continue;
         }
-        let Ok(ip) = parts[3].trim().parse::<Ipv4Addr>() else {
+        let kind = parts[0].trim();
+        let if_index = parts[1].trim().parse::<u32>().ok();
+        let alias = parts[2].trim().to_string();
+        let description = parts[3].trim().to_string();
+        let status = parts[8].trim();
+
+        if kind == "D" {
+            if include_disconnected {
+                result.push(NetworkAdapter {
+                    if_index,
+                    alias,
+                    description,
+                    ipv4: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                    ipv6_addrs: Vec::new(),
+                    gateway: None,
+                    route_metric: None,
+                    prefix_len: None,
+                    is_up: false,
+                });
+            }
+            continue;
+        }
+
+        let Ok(ip) = parts[4].trim().parse::<Ipv4Addr>() else {
             continue;
         };
-        if !is_usable_ipv4(ip) || !parts[7].trim().eq_ignore_ascii_case("Up") {
+        if !is_usable_ipv4(ip) || !status.eq_ignore_ascii_case("Up") {
             continue;
         }
+        let mut ipv6_addrs = Vec::new();
+        for tok in parts[9].split(',') {
+            let cleaned = tok.split('%').next().unwrap_or(tok).trim();
+            if let Ok(v6) = cleaned.parse::<Ipv6Addr>() {
+                if is_usable_ipv6(v6) {
+                    let addr = IpAddr::V6(v6);
+                    if !ipv6_addrs.contains(&addr) {
+                        ipv6_addrs.push(addr);
+                    }
+                }
+            }
+        }
+        if let Some(idx) = if_index {
+            v6_seen.insert(idx, ipv6_addrs.clone());
+        }
         result.push(NetworkAdapter {
-            if_index: parts[0].trim().parse::<u32>().ok(),
-            alias: parts[1].trim().to_string(),
-            description: parts[2].trim().to_string(),
+            if_index,
+            alias,
+            description,
             ipv4: IpAddr::V4(ip),
-            gateway: parts[4]
+            ipv6_addrs,
+            gateway: parts[5]
                 .trim()
                 .parse::<IpAddr>()
                 .ok()
                 .filter(|g| !g.is_unspecified()),
-            route_metric: parts[5].trim().parse::<u32>().ok(),
-            prefix_len: parts[6].trim().parse::<u8>().ok(),
+            route_metric: parts[6].trim().parse::<u32>().ok(),
+            prefix_len: parts[7].trim().parse::<u8>().ok(),
             is_up: true,
         });
     }
@@ -141,12 +220,14 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
     let mut alias = String::new();
     let mut desc = String::new();
     let mut ip: Option<Ipv4Addr> = None;
+    let mut ipv6s: Vec<IpAddr> = Vec::new();
     let mut gw: Option<IpAddr> = None;
     let mut disconnected = false;
 
     let flush = |alias: &mut String,
                  desc: &mut String,
                  ip: &mut Option<Ipv4Addr>,
+                 ipv6s: &mut Vec<IpAddr>,
                  gw: &mut Option<IpAddr>,
                  disc: &mut bool,
                  out: &mut Vec<NetworkAdapter>| {
@@ -157,6 +238,7 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
                     alias: alias.trim().to_string(),
                     description: desc.trim().to_string(),
                     ipv4: IpAddr::V4(v4),
+                    ipv6_addrs: std::mem::take(ipv6s),
                     gateway: gw.take(),
                     route_metric: None,
                     prefix_len: None,
@@ -166,6 +248,7 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
         }
         alias.clear();
         desc.clear();
+        ipv6s.clear();
         *gw = None;
         *disc = false;
     };
@@ -180,6 +263,7 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
                 &mut alias,
                 &mut desc,
                 &mut ip,
+                &mut ipv6s,
                 &mut gw,
                 &mut disconnected,
                 &mut adapters,
@@ -210,6 +294,20 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
                         ip = Some(v4);
                     }
                 }
+            } else if key_clean.starts_with("ipv6 address") {
+                let token = val_clean
+                    .split('(')
+                    .next()
+                    .unwrap_or(val_clean)
+                    .split('%')
+                    .next()
+                    .unwrap_or(val_clean)
+                    .trim();
+                if let Ok(v6) = token.parse::<Ipv6Addr>() {
+                    if is_usable_ipv6(v6) {
+                        ipv6s.push(IpAddr::V6(v6));
+                    }
+                }
             } else if key_clean == "default gateway" && !val_clean.is_empty() {
                 if let Ok(parsed) = val_clean.parse::<IpAddr>() {
                     if !parsed.is_unspecified() {
@@ -223,6 +321,7 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
         &mut alias,
         &mut desc,
         &mut ip,
+        &mut ipv6s,
         &mut gw,
         &mut disconnected,
         &mut adapters,
@@ -248,6 +347,7 @@ pub fn filter_adapters(discovered: Vec<NetworkAdapter>, filter: &[IpAddr]) -> Ve
                     alias: ip.to_string(),
                     description: "User-specified IP".into(),
                     ipv4: *ip,
+                    ipv6_addrs: Vec::new(),
                     gateway: None,
                     route_metric: None,
                     prefix_len: None,

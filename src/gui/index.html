@@ -56,8 +56,8 @@ body{margin:0;background:radial-gradient(1200px 600px at 85% -10%,rgba(77,163,25
 .section{display:none}.section.active{display:block}
 .field{display:flex;flex-direction:column;gap:6px;margin-bottom:12px}
 .field label{font-size:12px;color:var(--muted);font-weight:600}
-input[type=text],input[type=number]{width:100%;background:#0e1522;border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:9px;font-size:13px;outline:none}
-input:focus{border-color:var(--accent)}
+input[type=text],input[type=number],select,textarea{width:100%;background:#0e1522;border:1px solid var(--border);color:var(--text);padding:10px 12px;border-radius:9px;font-size:13px;outline:none;font-family:inherit}
+input:focus,select:focus,textarea:focus{border-color:var(--accent)}
 .switch-row{display:flex;align-items:center;justify-content:space-between;padding:8px 0;border-bottom:1px solid rgba(255,255,255,.05);font-size:13px}
 .check-inline{display:flex;align-items:center;gap:7px;font-size:12.5px;color:var(--muted);cursor:pointer}
 .progress-wrap{height:14px;background:#0e1522;border-radius:999px;overflow:hidden;border:1px solid var(--border);margin:10px 0}
@@ -135,6 +135,10 @@ code{background:#0e1522;padding:2px 6px;border-radius:6px;font-size:12px;color:#
       <svg id="sparkSvg" class="spark" viewBox="0 0 600 74" preserveAspectRatio="none"></svg>
     </div>
     <div id="adapterCards" class="grid cols-2"></div>
+    <div id="discSection" class="card" style="margin-top:16px;display:none">
+      <div class="kpi-label" style="margin-bottom:8px">Disconnected Network Adapters</div>
+      <div id="discList" style="font-size:12.5px;color:var(--muted);line-height:1.7"></div>
+    </div>
   </section>
 
   <!-- DOWNLOADS -->
@@ -240,7 +244,16 @@ code{background:#0e1522;padding:2px 6px;border-radius:6px;font-size:12px;color:#
           <div class="field"><label>HTTP Proxy Port</label><input id="setHttpPort" type="number" min="1024" max="65535" /></div>
           <div class="field"><label>SOCKS5 Proxy Port</label><input id="setSocksPort" type="number" min="1024" max="65535" /></div>
         </div>
+        <div class="field">
+          <label>Operating Mode (Load Balancer Proxy)</label>
+          <select id="setMode">
+            <option value="balanced">Balanced (Health-Weighted Multi-WAN)</option>
+            <option value="gaming">Gaming Mode (Lowest Latency First + Failover)</option>
+            <option value="failover">Failover Only (Highest Priority First)</option>
+          </select>
+        </div>
         <div class="field"><label>Default Download Folder</label><input id="setDlDir" type="text" /></div>
+        <div class="field"><label>Domain Routing Rules (one per line: domain=adapter_ip)</label><textarea id="setRules" rows="3" placeholder="*.example.com=192.168.10.5"></textarea></div>
         <div class="field"><label>Future Relay Endpoint (optional)</label><input id="setRelay" type="text" placeholder="udp://your-vps.example.com:51880" /></div>
         <button class="btn primary" id="saveSettingsBtn">Save Settings</button>
       </div>
@@ -353,7 +366,8 @@ async function poll(){
     $('totalTxMbps').textContent=fmtMbps(d.total_tx_bps);
     const enabledCount=d.adapters.filter(a=>a.enabled && a.status!=='Offline').length;
     $('activeCountVal').textContent=`${enabledCount} / ${d.adapters.length}`;
-    $('modeSub').textContent=d.settings.auto_select_adapters?'Automatic selection':'Manual selection';
+    const modeLabel = d.settings.operating_mode==='gaming'?'Gaming (low-latency)':d.settings.operating_mode==='failover'?'Failover priority':'Balanced';
+    $('modeSub').textContent=`${modeLabel} · ${d.settings.auto_select_adapters?'Auto':'Manual'}`;
 
     rxHist.push(d.total_rx_bps); txHist.push(d.total_tx_bps);
     if(rxHist.length>60){rxHist.shift();txHist.shift();}
@@ -363,11 +377,12 @@ async function poll(){
       const stale = a.age_secs > 10;
       const statusLabel = stale ? 'Stale' : a.status;
       const cls = statusLabel.toLowerCase();
+      const v6Line = (a.ipv6&&a.ipv6.length) ? ` · IPv6: ${esc(a.ipv6[0])}` : '';
       return `<div class="card">
         <div class="adapter-head">
           <div>
             <div class="adapter-title">${esc(a.alias)}</div>
-            <div class="adapter-ip">${esc(a.ipv4)} · ${esc(a.egress_ip||'Checking egress…')} ${a.colo?'('+esc(a.colo)+')':''}</div>
+            <div class="adapter-ip">${esc(a.ipv4)}${v6Line} · ${esc(a.egress_ip||'Checking egress…')} ${a.colo?'('+esc(a.colo)+')':''}</div>
           </div>
           <span class="badge ${cls}"><span class="dot"></span>${esc(statusLabel)}</span>
         </div>
@@ -381,11 +396,21 @@ async function poll(){
           <path d="${polyPath(a.rx_history,280,34)}" fill="none" stroke="#4da3ff" stroke-width="1.8" stroke-linejoin="round"/>
         </svg>
         <div class="meta">
-          <span>Idx ${a.if_index??'n/a'} · Metric ${a.metric??'n/a'} · ${a.unicast_if?'IP_UNICAST_IF':'bind-only'} · ${a.age_secs}s ago</span>
-          <button class="btn small ${a.enabled?'good':''}" onclick="toggleAdapter('${esc(a.ipv4)}',${!a.enabled})">${a.enabled?'Enabled':'Paused'}</button>
+          <span>Session: ↓${fmtMiB(a.session_rx_bytes||0)} ↑${fmtMiB(a.session_tx_bytes||0)} · ${a.unicast_if?'IP_UNICAST_IF':'bind-only'} · ${a.age_secs}s ago</span>
+          <span style="display:flex;gap:6px;align-items:center">
+            <button class="btn small" title="Cycle priority (1 = highest)" onclick="cyclePriority('${esc(a.ipv4)}',${a.priority||10})">P${a.priority||10}</button>
+            <button class="btn small ${a.enabled?'good':''}" onclick="toggleAdapter('${esc(a.ipv4)}',${!a.enabled})">${a.enabled?'Enabled':'Paused'}</button>
+          </span>
         </div>
       </div>`;
     }).join('');
+    const disc=d.disconnected||[];
+    if(disc.length){
+      $('discSection').style.display='block';
+      $('discList').innerHTML=disc.map(x=>`<div>• <strong>${esc(x.alias)}</strong> — ${esc(x.description||'Disconnected')}</div>`).join('');
+    }else{
+      $('discSection').style.display='none';
+    }
 
     // Download Manager
     const dl=d.download;
@@ -431,6 +456,8 @@ async function poll(){
       $('setSocksPort').value=d.settings.socks5_proxy_port;
       $('setDlDir').value=d.settings.download_dir;
       $('dlDir').value=d.settings.download_dir;
+      $('setMode').value=d.settings.operating_mode||'balanced';
+      $('setRules').value=(d.settings.domain_rules||[]).join('\n');
       $('setRelay').value=d.settings.relay_endpoint;
       settingsLoaded=true;
     }
@@ -461,6 +488,12 @@ window.toggleAdapter=async(ip,enabled)=>{
   toast(enabled?`Enabled ${ip}`:`Paused ${ip}`);
   poll();
 };
+window.cyclePriority=async(ip,cur)=>{
+  const next = cur===1?2:cur===2?3:cur===3?10:1;
+  await api('/api/adapters/priority',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ip,priority:String(next)})});
+  toast(`Priority for ${ip} set to P${next}`);
+  poll();
+};
 $('startDlBtn').onclick=async()=>{
   const url=$('dlUrl').value.trim(), name=$('dlName').value.trim(), dir=$('dlDir').value.trim();
   const resume=$('dlResume').checked, keep_partial=$('dlKeepPartial').checked;
@@ -484,6 +517,8 @@ $('saveSettingsBtn').onclick=async()=>{
     http_proxy_port:Number($('setHttpPort').value)||8899,
     socks5_proxy_port:Number($('setSocksPort').value)||1080,
     download_dir:$('setDlDir').value.trim(),
+    operating_mode:$('setMode').value,
+    domain_rules:$('setRules').value.split('\n').map(s=>s.trim()).filter(Boolean),
     relay_endpoint:$('setRelay').value.trim()
   };
   await api('/api/settings',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});

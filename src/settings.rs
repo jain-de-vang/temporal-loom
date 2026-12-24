@@ -24,6 +24,12 @@ pub struct AppSettings {
     pub download_dir: String,
     pub relay_endpoint: String,
     pub data_quotas_mb: HashMap<String, u64>,
+    /// Operating mode for the load balancer proxy: "balanced", "gaming", or "failover".
+    pub operating_mode: String,
+    /// Per-adapter priority (lower number = higher priority, default 10).
+    pub adapter_priorities: HashMap<String, u16>,
+    /// Optional domain routing rules (`pattern` -> `adapter_ip`), e.g. `*.github.com=192.168.10.5`.
+    pub domain_rules: Vec<(String, String)>,
 }
 
 impl Default for AppSettings {
@@ -44,6 +50,9 @@ impl Default for AppSettings {
             download_dir: default_dl,
             relay_endpoint: String::new(),
             data_quotas_mb: HashMap::new(),
+            operating_mode: "balanced".to_string(),
+            adapter_priorities: HashMap::new(),
+            domain_rules: Vec::new(),
         }
     }
 }
@@ -97,6 +106,11 @@ impl AppSettings {
         self.enabled_adapter_ips.iter().any(|e| e == &s)
     }
 
+    pub fn adapter_priority(&self, ip: &IpAddr) -> u16 {
+        let s = ip.to_string();
+        self.adapter_priorities.get(&s).copied().unwrap_or(10)
+    }
+
     pub fn to_json(&self) -> String {
         let enabled: Vec<String> = self
             .enabled_adapter_ips
@@ -109,8 +123,19 @@ impl AppSettings {
             .map(|(k, v)| format!("\"{}\": {v}", json_esc(k)))
             .collect();
         quotas.sort();
+        let mut prios: Vec<String> = self
+            .adapter_priorities
+            .iter()
+            .map(|(k, v)| format!("\"{}\": {v}", json_esc(k)))
+            .collect();
+        prios.sort();
+        let rules: Vec<String> = self
+            .domain_rules
+            .iter()
+            .map(|(pat, ip)| format!("\"{}={}\"", json_esc(pat), json_esc(ip)))
+            .collect();
         format!(
-            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}}\n}}\n",
+            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}]\n}}\n",
             self.auto_select_adapters,
             enabled.join(", "),
             self.chunk_size_mb,
@@ -124,7 +149,10 @@ impl AppSettings {
             self.socks5_proxy_port,
             json_esc(&self.download_dir),
             json_esc(&self.relay_endpoint),
-            quotas.join(", ")
+            quotas.join(", "),
+            json_esc(&self.operating_mode),
+            prios.join(", "),
+            rules.join(", ")
         )
     }
 
@@ -191,6 +219,40 @@ impl AppSettings {
                 }
             }
             s.data_quotas_mb = map;
+        }
+        if let Some(v) = find_str(text, "operating_mode") {
+            let mode = v.trim().to_ascii_lowercase();
+            if matches!(mode.as_str(), "balanced" | "gaming" | "failover") {
+                s.operating_mode = mode;
+            }
+        }
+        if let Some(obj) = find_delimited(text, "adapter_priorities", '{', '}') {
+            let mut map = HashMap::new();
+            for pair in obj.split(',') {
+                if let Some((ip_s, p_s)) = pair.split_once(':') {
+                    let ip = json_unesc(ip_s.trim().trim_matches('"'));
+                    if let Ok(p) = p_s.trim().parse::<u16>() {
+                        if !ip.is_empty() && (1..=99).contains(&p) {
+                            map.insert(ip, p);
+                        }
+                    }
+                }
+            }
+            s.adapter_priorities = map;
+        }
+        if let Some(arr) = find_delimited(text, "domain_rules", '[', ']') {
+            let mut rules = Vec::new();
+            for item in arr.split(',') {
+                let raw = json_unesc(item.trim().trim_matches('"'));
+                if let Some((pat, ip)) = raw.split_once('=') {
+                    let p = pat.trim().to_ascii_lowercase();
+                    let a = ip.trim().to_string();
+                    if !p.is_empty() && a.parse::<IpAddr>().is_ok() {
+                        rules.push((p, a));
+                    }
+                }
+            }
+            s.domain_rules = rules;
         }
         s
     }

@@ -8,10 +8,10 @@ use crate::error::{LoomError, LoomResult};
 use crate::logs::LogBuffer;
 use crate::net::{
     AdapterIoBytes, NetworkAdapter, ProbeHistory, StabilityMetrics, check_connectivity_all,
-    discover_adapters, measure_tcp_rtt_pinned, probe_unicast_if_supported,
+    discover_all_adapters, measure_tcp_rtt_pinned, probe_unicast_if_supported,
     snapshot_adapter_io_counters,
 };
-use crate::proxy::{MultiWanProxy, ProxyAdapterChoice};
+use crate::proxy::{MultiWanProxy, ProxyAdapterChoice, ProxyDomainRule, ProxyMode};
 use crate::settings::{AppSettings, json_esc, json_unesc};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -42,6 +42,8 @@ struct LiveAdapter {
     unicast_if: bool,
     rx_bps: f64,
     tx_bps: f64,
+    session_rx_bytes: u64,
+    session_tx_bytes: u64,
     rx_history: VecDeque<f64>,
     last_updated_secs: u64,
     history: ProbeHistory,
@@ -107,12 +109,14 @@ struct ProxyRuntime {
 pub struct AppState {
     settings: Arc<RwLock<AppSettings>>,
     adapters: Arc<RwLock<Vec<LiveAdapter>>>,
+    disconnected: Arc<RwLock<Vec<NetworkAdapter>>>,
     download: Arc<Mutex<DownloadUiState>>,
     dl_cancel: Arc<Mutex<Option<watch::Sender<bool>>>>,
     proxy: MultiWanProxy,
     proxy_rt: Arc<Mutex<Option<ProxyRuntime>>>,
     logs: LogBuffer,
     last_io: Arc<Mutex<(Instant, HashMap<String, AdapterIoBytes>)>>,
+    tick_counter: Arc<Mutex<u64>>,
 }
 
 impl AppState {
@@ -130,19 +134,26 @@ impl AppState {
         Self {
             settings: Arc::new(RwLock::new(settings)),
             adapters: Arc::new(RwLock::new(Vec::new())),
+            disconnected: Arc::new(RwLock::new(Vec::new())),
             download: Arc::new(Mutex::new(dl)),
             dl_cancel: Arc::new(Mutex::new(None)),
             proxy,
             proxy_rt: Arc::new(Mutex::new(None)),
             logs,
             last_io: Arc::new(Mutex::new((Instant::now(), HashMap::new()))),
+            tick_counter: Arc::new(Mutex::new(0)),
         }
     }
 
     pub async fn refresh_adapters(&self) {
-        let discovered = discover_adapters();
+        let all = discover_all_adapters();
+        let discovered: Vec<NetworkAdapter> = all.iter().filter(|a| a.is_up).cloned().collect();
+        let down: Vec<NetworkAdapter> = all.into_iter().filter(|a| !a.is_up).collect();
+        if let Ok(mut d) = self.disconnected.write() {
+            *d = down;
+        }
         let checks = check_connectivity_all(&discovered, Duration::from_secs(5)).await;
-        let existing: HashMap<String, (ProbeHistory, VecDeque<f64>, f64, f64)> = self
+        let existing: HashMap<String, (ProbeHistory, VecDeque<f64>, f64, f64, u64, u64)> = self
             .adapters
             .read()
             .map(|list| {
@@ -150,7 +161,14 @@ impl AppState {
                     .map(|a| {
                         (
                             a.adapter.ipv4.to_string(),
-                            (a.history.clone(), a.rx_history.clone(), a.rx_bps, a.tx_bps),
+                            (
+                                a.history.clone(),
+                                a.rx_history.clone(),
+                                a.rx_bps,
+                                a.tx_bps,
+                                a.session_rx_bytes,
+                                a.session_tx_bytes,
+                            ),
                         )
                     })
                     .collect()
@@ -161,7 +179,7 @@ impl AppState {
         let mut updated = Vec::new();
         for c in checks {
             let key = c.adapter.ipv4.to_string();
-            let (history, rx_history, rx_bps, tx_bps) =
+            let (history, rx_history, rx_bps, tx_bps, session_rx_bytes, session_tx_bytes) =
                 existing.get(&key).cloned().unwrap_or_default();
             let metrics = if c.online {
                 history.metrics()
@@ -179,6 +197,8 @@ impl AppState {
                 unicast_if,
                 rx_bps,
                 tx_bps,
+                session_rx_bytes,
+                session_tx_bytes,
                 rx_history,
                 last_updated_secs: ts,
                 history,
@@ -196,17 +216,28 @@ impl AppState {
     }
 
     pub async fn monitor_tick(&self) {
+        let should_rediscover = {
+            let mut tc = self.tick_counter.lock().unwrap();
+            *tc += 1;
+            *tc % 15 == 0
+        };
+        if should_rediscover {
+            self.refresh_adapters().await;
+            return;
+        }
         let counters = snapshot_adapter_io_counters();
         let deltas = {
             let mut guard = self.last_io.lock().unwrap();
             let now = Instant::now();
             let dt = now.duration_since(guard.0).as_secs_f64().max(0.25);
-            let mut map: HashMap<String, (f64, f64)> = HashMap::new();
+            let mut map: HashMap<String, (f64, f64, u64, u64)> = HashMap::new();
             for (name, cur) in &counters {
                 if let Some(prev) = guard.1.get(name) {
-                    let drx = cur.rx_bytes.saturating_sub(prev.rx_bytes) as f64 / dt;
-                    let dtx = cur.tx_bytes.saturating_sub(prev.tx_bytes) as f64 / dt;
-                    map.insert(name.clone(), (drx, dtx));
+                    let raw_rx = cur.rx_bytes.saturating_sub(prev.rx_bytes);
+                    let raw_tx = cur.tx_bytes.saturating_sub(prev.tx_bytes);
+                    let drx = raw_rx as f64 / dt;
+                    let dtx = raw_tx as f64 / dt;
+                    map.insert(name.clone(), (drx, dtx, raw_rx, raw_tx));
                 }
             }
             *guard = (now, counters);
@@ -238,9 +269,11 @@ impl AppState {
         let ts = now_secs();
         if let Ok(mut list) = self.adapters.write() {
             for a in list.iter_mut() {
-                if let Some(&(rx, tx)) = deltas.get(&a.adapter.alias) {
+                if let Some(&(rx, tx, raw_rx, raw_tx)) = deltas.get(&a.adapter.alias) {
                     a.rx_bps = rx;
                     a.tx_bps = tx;
+                    a.session_rx_bytes = a.session_rx_bytes.saturating_add(raw_rx);
+                    a.session_tx_bytes = a.session_tx_bytes.saturating_add(raw_tx);
                     if a.rx_history.len() >= ADAPTER_SPARK_LEN {
                         a.rx_history.pop_front();
                     }
@@ -273,11 +306,25 @@ impl AppState {
                 _ => 1,
             };
             choices.push(ProxyAdapterChoice {
+                priority: settings.adapter_priority(&a.adapter.ipv4),
+                rtt_ms: a.metrics.rtt_ms,
                 adapter: a.adapter,
                 egress_ip: a.egress_ip,
                 weight,
             });
         }
+        self.proxy
+            .set_mode(ProxyMode::from_str_lossy(&settings.operating_mode));
+        self.proxy.set_domain_rules(
+            settings
+                .domain_rules
+                .iter()
+                .map(|(pattern, adapter_ip)| ProxyDomainRule {
+                    pattern: pattern.clone(),
+                    adapter_ip: adapter_ip.clone(),
+                })
+                .collect(),
+        );
         self.proxy.update_adapters(choices);
     }
 
@@ -525,20 +572,46 @@ impl AppState {
                 .unwrap_or_else(|| "null".into());
             let age_secs = cur_ts.saturating_sub(a.last_updated_secs);
             let hist_s: Vec<String> = a.rx_history.iter().map(|v| format!("{v:.0}")).collect();
+            let v6_s: Vec<String> = a
+                .adapter
+                .ipv6_addrs
+                .iter()
+                .map(|v| format!("\"{}\"", json_esc(&v.to_string())))
+                .collect();
+            let priority = settings.adapter_priority(&a.adapter.ipv4);
             let _ = write!(
                 out,
-                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"if_index\":{if_s},\"metric\":{met_s},\"unicast_if\":{},\"enabled\":{enabled},\"egress_ip\":\"{}\",\"colo\":\"{}\",\"rx_bps\":{:.1},\"tx_bps\":{:.1},\"rtt_ms\":{rtt_s},\"jitter_ms\":{jitter_s},\"loss_pct\":{:.1},\"stability\":{},\"status\":\"{}\",\"age_secs\":{age_secs},\"rx_history\":[{}]}}",
+                "{{\"alias\":\"{}\",\"ipv4\":\"{}\",\"ipv6\":[{}],\"if_index\":{if_s},\"metric\":{met_s},\"priority\":{priority},\"unicast_if\":{},\"enabled\":{enabled},\"egress_ip\":\"{}\",\"colo\":\"{}\",\"rx_bps\":{:.1},\"tx_bps\":{:.1},\"session_rx_bytes\":{},\"session_tx_bytes\":{},\"rtt_ms\":{rtt_s},\"jitter_ms\":{jitter_s},\"loss_pct\":{:.1},\"stability\":{},\"status\":\"{}\",\"age_secs\":{age_secs},\"rx_history\":[{}]}}",
                 json_esc(&a.adapter.short_label()),
                 json_esc(&a.adapter.ipv4.to_string()),
+                v6_s.join(","),
                 a.unicast_if,
                 json_esc(a.egress_ip.as_deref().unwrap_or("")),
                 json_esc(a.colo.as_deref().unwrap_or("")),
                 a.rx_bps,
                 a.tx_bps,
+                a.session_rx_bytes,
+                a.session_tx_bytes,
                 a.metrics.packet_loss_pct,
                 a.metrics.stability_score,
                 a.metrics.status,
                 hist_s.join(",")
+            );
+        }
+        let disc = self.disconnected.read().unwrap().clone();
+        let _ = write!(out, "],\"disconnected\":[");
+        for (i, d) in disc.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"alias\":\"{}\",\"description\":\"{}\",\"if_index\":{}}}",
+                json_esc(&d.short_label()),
+                json_esc(&d.description),
+                d.if_index
+                    .map(|v| v.to_string())
+                    .unwrap_or_else(|| "null".into())
             );
         }
         let _ = write!(
@@ -892,6 +965,20 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
             state.sync_proxy_choices();
             write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
         }
+        ("POST", "/api/adapters/priority") => {
+            let ip = extract_json_str(body, "ip").unwrap_or_default();
+            let prio = extract_json_str(body, "priority")
+                .and_then(|s| s.parse::<u16>().ok())
+                .unwrap_or(10)
+                .clamp(1, 99);
+            if ip.parse::<IpAddr>().is_ok() {
+                let mut s = state.settings.write().unwrap();
+                s.adapter_priorities.insert(ip, prio);
+                let _ = s.save_default();
+            }
+            state.sync_proxy_choices();
+            write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
+        }
         ("POST", "/api/proxy/toggle") => match state.toggle_proxy() {
             Ok(running) => {
                 let body = format!("{{\"running\":{running}}}");
@@ -958,6 +1045,8 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
                     cur.download_dir = parsed.download_dir;
                 }
                 cur.relay_endpoint = parsed.relay_endpoint;
+                cur.operating_mode = parsed.operating_mode;
+                cur.domain_rules = parsed.domain_rules;
                 let _ = cur.save_default();
             }
             state.logs.info("settings", "Updated and saved settings");

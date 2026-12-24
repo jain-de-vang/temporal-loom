@@ -7,7 +7,10 @@ pub mod win_bind;
 pub use binding::{
     BindingStrategy, BoundClient, build_adapter_client, build_adapter_clients, build_bound_client,
 };
-pub use discovery::{NetworkAdapter, discover_adapters, filter_adapters, parse_ipconfig_all};
+pub use discovery::{
+    NetworkAdapter, discover_adapters, discover_all_adapters, filter_adapters, is_usable_ipv6,
+    parse_ipconfig_all,
+};
 pub use health::{
     AdapterIoBytes, ConnectivityResult, ProbeHistory, StabilityMetrics, check_connectivity_all,
     detect_duplicate_egress, measure_tcp_rtt_pinned, parse_cloudflare_trace,

@@ -25,12 +25,64 @@ const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Scheduling policy for the local multi-WAN load balancer proxy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProxyMode {
+    /// Health-weighted round-robin across all healthy adapters.
+    Balanced,
+    /// Latency-first routing (picks lowest RTT healthy adapter; fails over automatically).
+    Gaming,
+    /// Sticky priority failover (picks lowest priority number healthy adapter).
+    Failover,
+}
+
+impl ProxyMode {
+    pub fn from_str_lossy(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "gaming" => ProxyMode::Gaming,
+            "failover" => ProxyMode::Failover,
+            _ => ProxyMode::Balanced,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ProxyMode::Balanced => "balanced",
+            ProxyMode::Gaming => "gaming",
+            ProxyMode::Failover => "failover",
+        }
+    }
+}
+
+/// Optional domain-to-adapter routing rule (`pattern` may be exact or `*.suffix`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ProxyDomainRule {
+    pub pattern: String,
+    pub adapter_ip: String,
+}
+
+impl ProxyDomainRule {
+    pub fn matches_host(&self, host: &str) -> bool {
+        let h = host.trim().to_ascii_lowercase();
+        let p = self.pattern.trim().to_ascii_lowercase();
+        if let Some(suffix) = p.strip_prefix("*.") {
+            h == suffix || h.ends_with(&format!(".{suffix}"))
+        } else {
+            h == p
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct ProxyAdapterChoice {
     pub adapter: NetworkAdapter,
     pub egress_ip: Option<String>,
     /// Relative scheduling weight (>= 1).
     pub weight: u32,
+    /// Adapter priority (lower number = higher priority, default 10).
+    pub priority: u16,
+    /// Latest measured TCP connect RTT in ms (used in Gaming mode).
+    pub rtt_ms: Option<f64>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -104,6 +156,8 @@ impl AdapterCounters {
 
 struct ProxyState {
     choices: Vec<ProxyAdapterChoice>,
+    mode: ProxyMode,
+    domain_rules: Vec<ProxyDomainRule>,
     rr_cursor: usize,
     counters: HashMap<String, Arc<AdapterCounters>>,
 }
@@ -124,6 +178,8 @@ impl MultiWanProxy {
         Self {
             state: Arc::new(RwLock::new(ProxyState {
                 choices: Vec::new(),
+                mode: ProxyMode::Balanced,
+                domain_rules: Vec::new(),
                 rr_cursor: 0,
                 counters: HashMap::new(),
             })),
@@ -192,7 +248,27 @@ impl MultiWanProxy {
         }
     }
 
-    fn ordered_candidates(&self) -> Vec<(NetworkAdapter, Arc<AdapterCounters>)> {
+    pub fn set_mode(&self, mode: ProxyMode) {
+        if let Ok(mut st) = self.state.write() {
+            st.mode = mode;
+        }
+    }
+
+    pub fn set_domain_rules(&self, rules: Vec<ProxyDomainRule>) {
+        if let Ok(mut st) = self.state.write() {
+            st.domain_rules = rules;
+        }
+    }
+
+    /// Returns the ordered list of candidate adapters for `host` (useful for tests/diagnostics).
+    pub fn preview_route_order(&self, host: &str) -> Vec<NetworkAdapter> {
+        self.ordered_candidates_for(host)
+            .into_iter()
+            .map(|(ad, _)| ad)
+            .collect()
+    }
+
+    fn ordered_candidates_for(&self, host: &str) -> Vec<(NetworkAdapter, Arc<AdapterCounters>)> {
         let Ok(mut st) = self.state.write() else {
             return Vec::new();
         };
@@ -200,34 +276,79 @@ impl MultiWanProxy {
             return Vec::new();
         }
         let choice_count = st.choices.len();
-        let mut ring: Vec<usize> = Vec::new();
-        for (idx, c) in st.choices.iter().enumerate() {
-            let key = c.adapter.ipv4.to_string();
-            let cooling = st
-                .counters
-                .get(&key)
-                .map(|cnt| cnt.is_cooling())
-                .unwrap_or(false);
-            if cooling {
-                continue;
+        let mode = st.mode;
+
+        let pinned_idx = st
+            .domain_rules
+            .iter()
+            .find(|r| r.matches_host(host))
+            .and_then(|r| {
+                st.choices
+                    .iter()
+                    .position(|c| c.adapter.ipv4.to_string() == r.adapter_ip)
+            });
+
+        let mut order: Vec<usize> = match (pinned_idx, mode) {
+            (Some(p), _) => {
+                let mut v = vec![p];
+                for i in 0..choice_count {
+                    if i != p {
+                        v.push(i);
+                    }
+                }
+                v
             }
-            let reps = c.weight.clamp(1, 8) as usize;
-            for _ in 0..reps {
-                ring.push(idx);
+            (None, ProxyMode::Gaming) => {
+                let mut idxs: Vec<usize> = (0..choice_count).collect();
+                idxs.sort_by(|&a, &b| {
+                    let ra = st.choices[a].rtt_ms.unwrap_or(f64::MAX);
+                    let rb = st.choices[b].rtt_ms.unwrap_or(f64::MAX);
+                    ra.partial_cmp(&rb)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                        .then_with(|| st.choices[a].priority.cmp(&st.choices[b].priority))
+                });
+                idxs
             }
-        }
-        // If every adapter is cooling down, include all choices for recovery attempt.
-        if ring.is_empty() {
-            for idx in 0..choice_count {
-                ring.push(idx);
+            (None, ProxyMode::Failover) => {
+                let mut idxs: Vec<usize> = (0..choice_count).collect();
+                idxs.sort_by_key(|&i| st.choices[i].priority);
+                idxs
             }
-        }
-        let pick_pos = st.rr_cursor % ring.len();
-        st.rr_cursor = st.rr_cursor.wrapping_add(1);
-        let first_idx = ring[pick_pos];
+            (None, ProxyMode::Balanced) => {
+                let mut ring: Vec<usize> = Vec::new();
+                for (idx, c) in st.choices.iter().enumerate() {
+                    let key = c.adapter.ipv4.to_string();
+                    let cooling = st
+                        .counters
+                        .get(&key)
+                        .map(|cnt| cnt.is_cooling())
+                        .unwrap_or(false);
+                    if cooling {
+                        continue;
+                    }
+                    let reps = c.weight.clamp(1, 8) as usize;
+                    for _ in 0..reps {
+                        ring.push(idx);
+                    }
+                }
+                if ring.is_empty() {
+                    ring.extend(0..choice_count);
+                }
+                let pick_pos = st.rr_cursor % ring.len();
+                st.rr_cursor = st.rr_cursor.wrapping_add(1);
+                let first_idx = ring[pick_pos];
+                let mut v = vec![first_idx];
+                for i in 0..choice_count {
+                    if i != first_idx {
+                        v.push(i);
+                    }
+                }
+                v
+            }
+        };
 
         let mut out = Vec::with_capacity(choice_count);
-        let mut push_idx = |i: usize| {
+        for i in order.drain(..) {
             let ad = st.choices[i].adapter.clone();
             let eg = st.choices[i].egress_ip.clone();
             let key = ad.ipv4.to_string();
@@ -247,12 +368,6 @@ impl MultiWanProxy {
                 })
                 .clone();
             out.push((ad, cnt));
-        };
-        push_idx(first_idx);
-        for i in 0..choice_count {
-            if i != first_idx {
-                push_idx(i);
-            }
         }
         // Stable partition: put non-cooling adapters before cooling ones.
         out.sort_by_key(|(_, cnt)| if cnt.is_cooling() { 1u8 } else { 0u8 });
@@ -307,7 +422,7 @@ impl MultiWanProxy {
     ) -> LoomResult<(TcpStream, Arc<AdapterCounters>)> {
         let target = format!("{host}:{port}");
         let addr = resolve_ipv4(host, port, self.connect_timeout).await?;
-        let candidates = self.ordered_candidates();
+        let candidates = self.ordered_candidates_for(host);
         if candidates.is_empty() {
             return Err(LoomError::NoAdapters(
                 "No enabled adapters available for proxy routing.".into(),
