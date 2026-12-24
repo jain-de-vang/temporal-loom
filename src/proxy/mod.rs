@@ -512,16 +512,30 @@ impl MultiWanProxy {
         let (mut rr, mut rw) = remote.into_split();
         let tx_cnt = Arc::clone(&counters);
         let rx_cnt = counters;
+        let epoch = Instant::now();
+        // Shared bidirectional activity clock: a long download stays open even when the
+        // client sends zero bytes while the server actively streams data.
+        let last_activity_ms = Arc::new(AtomicU64::new(0));
+        let act_c2r = Arc::clone(&last_activity_ms);
+        let act_r2c = last_activity_ms;
+        let idle_ms = RELAY_IDLE_TIMEOUT.as_millis() as u64;
 
         let c2r = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
             loop {
-                match tokio::time::timeout(RELAY_IDLE_TIMEOUT, cr.read(&mut buf)).await {
+                match tokio::time::timeout(Duration::from_secs(30), cr.read(&mut buf)).await {
                     Ok(Ok(n)) if n > 0 => {
+                        act_c2r.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                         if rw.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                         tx_cnt.tx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        let last = act_c2r.load(Ordering::Relaxed);
+                        if (epoch.elapsed().as_millis() as u64).saturating_sub(last) >= idle_ms {
+                            break;
+                        }
                     }
                     _ => break,
                 }
@@ -532,12 +546,19 @@ impl MultiWanProxy {
         let r2c = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
             loop {
-                match tokio::time::timeout(RELAY_IDLE_TIMEOUT, rr.read(&mut buf)).await {
+                match tokio::time::timeout(Duration::from_secs(30), rr.read(&mut buf)).await {
                     Ok(Ok(n)) if n > 0 => {
+                        act_r2c.store(epoch.elapsed().as_millis() as u64, Ordering::Relaxed);
                         if cw.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                         rx_cnt.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    Err(_) => {
+                        let last = act_r2c.load(Ordering::Relaxed);
+                        if (epoch.elapsed().as_millis() as u64).saturating_sub(last) >= idle_ms {
+                            break;
+                        }
                     }
                     _ => break,
                 }
