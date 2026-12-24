@@ -1247,6 +1247,87 @@ fn proxy_modes_gaming_failover_and_domain_rules() {
 }
 
 #[test]
+fn proxy_balanced_interleaved_wrr_spreads_consecutive_requests() {
+    use temporal_loom::logs::LogBuffer;
+    use temporal_loom::proxy::{MultiWanProxy, ProxyAdapterChoice, ProxyMode};
+
+    let mut a = loopback_adapter("Ethernet 2");
+    a.ipv4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let mut b = loopback_adapter("Wi-Fi");
+    b.ipv4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+
+    let proxy = MultiWanProxy::new(Duration::from_secs(2), LogBuffer::new());
+    proxy.set_mode(ProxyMode::Balanced);
+
+    // Equal high weights (3, 3) MUST strictly alternate instead of bursting 3+3.
+    proxy.update_adapters(vec![
+        ProxyAdapterChoice {
+            adapter: a.clone(),
+            egress_ip: Some("1.1.1.1".into()),
+            weight: 3,
+            priority: 10,
+            rtt_ms: Some(30.0),
+        },
+        ProxyAdapterChoice {
+            adapter: b.clone(),
+            egress_ip: Some("2.2.2.2".into()),
+            weight: 3,
+            priority: 10,
+            rtt_ms: Some(30.0),
+        },
+    ]);
+    let picks: Vec<String> = (0..6)
+        .map(|_| {
+            proxy.preview_route_order("speed.cloudflare.com")[0]
+                .alias
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        picks,
+        vec![
+            "Ethernet 2",
+            "Wi-Fi",
+            "Ethernet 2",
+            "Wi-Fi",
+            "Ethernet 2",
+            "Wi-Fi"
+        ]
+    );
+
+    // Unequal weights (3, 1) on a fresh cursor must hit both adapters in the first two requests.
+    let proxy2 = MultiWanProxy::new(Duration::from_secs(2), LogBuffer::new());
+    proxy2.set_mode(ProxyMode::Balanced);
+    proxy2.update_adapters(vec![
+        ProxyAdapterChoice {
+            adapter: a,
+            egress_ip: Some("1.1.1.1".into()),
+            weight: 3,
+            priority: 10,
+            rtt_ms: Some(30.0),
+        },
+        ProxyAdapterChoice {
+            adapter: b,
+            egress_ip: Some("2.2.2.2".into()),
+            weight: 1,
+            priority: 10,
+            rtt_ms: Some(30.0),
+        },
+    ]);
+    let unequal: Vec<String> = (0..4)
+        .map(|_| {
+            proxy2.preview_route_order("speed.cloudflare.com")[0]
+                .alias
+                .clone()
+        })
+        .collect();
+    assert_eq!(
+        unequal,
+        vec!["Ethernet 2", "Wi-Fi", "Ethernet 2", "Ethernet 2"]
+    );
+}
+
+#[test]
 fn sys_proxy_backup_round_trip_and_tray_cli_parsing() {
     use temporal_loom::net::sys_proxy::{DEFAULT_PROXY_BYPASS, ProxyBackup};
 

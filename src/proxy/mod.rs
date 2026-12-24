@@ -316,7 +316,10 @@ impl MultiWanProxy {
                 idxs
             }
             (None, ProxyMode::Balanced) => {
-                let mut ring: Vec<usize> = Vec::new();
+                // Build an interleaved weighted ring so consecutive connections spread
+                // across healthy adapters (e.g. weights (3,3) -> [0,1,0,1,0,1] instead
+                // of contiguous bursts [0,0,0,1,1,1]).
+                let mut eligible: Vec<(usize, usize)> = Vec::new();
                 for (idx, c) in st.choices.iter().enumerate() {
                     let key = c.adapter.ipv4.to_string();
                     let cooling = st
@@ -327,13 +330,19 @@ impl MultiWanProxy {
                     if cooling {
                         continue;
                     }
-                    let reps = c.weight.clamp(1, 8) as usize;
-                    for _ in 0..reps {
-                        ring.push(idx);
-                    }
+                    eligible.push((idx, c.weight.clamp(1, 8) as usize));
                 }
-                if ring.is_empty() {
-                    ring.extend(0..choice_count);
+                if eligible.is_empty() {
+                    eligible.extend((0..choice_count).map(|idx| (idx, 1)));
+                }
+                let max_weight = eligible.iter().map(|&(_, w)| w).max().unwrap_or(1);
+                let mut ring: Vec<usize> = Vec::new();
+                for round in 0..max_weight {
+                    for &(idx, w) in &eligible {
+                        if round < w {
+                            ring.push(idx);
+                        }
+                    }
                 }
                 let pick_pos = st.rr_cursor % ring.len();
                 st.rr_cursor = st.rr_cursor.wrapping_add(1);
