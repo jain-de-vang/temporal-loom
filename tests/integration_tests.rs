@@ -1299,3 +1299,79 @@ fn sys_proxy_backup_round_trip_and_tray_cli_parsing() {
         other => panic!("expected Tray explicit, got {other:?}"),
     }
 }
+
+#[test]
+fn proxy_handles_large_headers_origin_form_and_never_sends_empty_error() {
+    use temporal_loom::logs::LogBuffer;
+    use temporal_loom::proxy::{MultiWanProxy, ProxyAdapterChoice};
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(async {
+        let srv = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_addr = srv.local_addr().unwrap();
+        let srv_task = tokio::spawn(async move {
+            loop {
+                let Ok((mut s, _)) = srv.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 32 * 1024];
+                    let n = s.read(&mut buf).await.unwrap_or(0);
+                    if n > 0 {
+                        let resp = "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
+                        let _ = s.write_all(resp.as_bytes()).await;
+                    }
+                });
+            }
+        });
+
+        let proxy = MultiWanProxy::new(Duration::from_secs(2), LogBuffer::new());
+        proxy.update_adapters(vec![ProxyAdapterChoice {
+            adapter: loopback_adapter("Loop"),
+            egress_ip: Some("127.0.0.1".into()),
+            weight: 1,
+            priority: 1,
+            rtt_ms: Some(1.0),
+        }]);
+        let plist = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paddr = plist.local_addr().unwrap();
+        let (stop_tx, stop_rx) = watch::channel(false);
+        let ptask = tokio::spawn(async move { proxy.serve_http_listener(plist, stop_rx).await });
+
+        // 1. Origin-form HTTP with Host header (was returning 0 bytes!).
+        let mut c1 = tokio::net::TcpStream::connect(paddr).await.unwrap();
+        let req1 = format!("GET /test HTTP/1.1\r\nHost: {srv_addr}\r\nConnection: close\r\n\r\n");
+        c1.write_all(req1.as_bytes()).await.unwrap();
+        let mut out1 = Vec::new();
+        c1.read_to_end(&mut out1).await.unwrap();
+        let s1 = String::from_utf8_lossy(&out1);
+        assert!(s1.starts_with("HTTP/1.1 200 OK"), "origin-form failed: {s1}");
+
+        // 2. 12 KiB HTTP header (exceeded old 8 KiB cap and caused reset!).
+        let mut c2 = tokio::net::TcpStream::connect(paddr).await.unwrap();
+        let pad = "a".repeat(12 * 1024);
+        let req2 = format!(
+            "GET http://{srv_addr}/big HTTP/1.1\r\nHost: {srv_addr}\r\nX-Pad: {pad}\r\nConnection: close\r\n\r\n"
+        );
+        c2.write_all(req2.as_bytes()).await.unwrap();
+        let mut out2 = Vec::new();
+        c2.read_to_end(&mut out2).await.unwrap();
+        let s2 = String::from_utf8_lossy(&out2);
+        assert!(s2.starts_with("HTTP/1.1 200 OK"), "12KB header failed: {s2}");
+
+        // 3. Invalid request must return HTTP 400 (NEVER 0 bytes / ERR_EMPTY_RESPONSE!).
+        let mut c3 = tokio::net::TcpStream::connect(paddr).await.unwrap();
+        c3.write_all(b"GET /nohost HTTP/1.1\r\n\r\n").await.unwrap();
+        let mut out3 = Vec::new();
+        c3.read_to_end(&mut out3).await.unwrap();
+        let s3 = String::from_utf8_lossy(&out3);
+        assert!(s3.starts_with("HTTP/1.1 400"), "expected 400, got: {s3}");
+
+        let _ = stop_tx.send(true);
+        let _ = ptask.await;
+        srv_task.abort();
+    });
+}

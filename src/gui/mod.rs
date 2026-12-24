@@ -11,7 +11,9 @@ use crate::net::{
     discover_all_adapters, measure_tcp_rtt_pinned, probe_unicast_if_supported,
     snapshot_adapter_io_counters,
 };
-use crate::proxy::{MultiWanProxy, ProxyAdapterChoice, ProxyDomainRule, ProxyMode};
+use crate::proxy::{
+    MultiWanProxy, ProxyAdapterChoice, ProxyDomainRule, ProxyMode, verify_proxy_health,
+};
 use crate::settings::{AppSettings, json_esc, json_unesc};
 use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
@@ -357,14 +359,26 @@ impl AppState {
         self.sync_proxy_choices();
     }
 
-    pub fn set_system_proxy_enabled(&self, enabled: bool) -> LoomResult<bool> {
+    pub async fn set_system_proxy_enabled(&self, enabled: bool) -> LoomResult<bool> {
         let port = self.settings.read().unwrap().http_proxy_port;
-        let http_addr = format!("127.0.0.1:{port}");
+        let http_addr_str = format!("127.0.0.1:{port}");
+        let http_addr: SocketAddr = http_addr_str
+            .parse()
+            .map_err(|_| LoomError::Config("Invalid HTTP proxy port".into()))?;
         if enabled {
             if !self.is_proxy_running() {
                 let _ = self.toggle_proxy()?;
             }
-            crate::net::sys_proxy::apply_system_proxy(&http_addr)?;
+            if let Err(err) = verify_proxy_health(http_addr, Duration::from_secs(6)).await {
+                self.logs.error(
+                    "sys-proxy",
+                    format!("Refused to enable Windows system proxy (health check failed): {err}"),
+                );
+                return Err(LoomError::Network(format!(
+                    "Proxy health check failed — Windows settings were NOT changed: {err}"
+                )));
+            }
+            crate::net::sys_proxy::apply_system_proxy(&http_addr_str)?;
             {
                 let mut s = self.settings.write().unwrap();
                 s.manage_system_proxy = true;
@@ -372,7 +386,9 @@ impl AppState {
             }
             self.logs.info(
                 "sys-proxy",
-                format!("Enabled reversible Windows HKCU proxy -> {http_addr}"),
+                format!(
+                    "Health check passed; enabled reversible Windows HKCU proxy -> {http_addr_str}"
+                ),
             );
             Ok(true)
         } else {
@@ -402,17 +418,35 @@ impl AppState {
         let socks_addr: SocketAddr = format!("127.0.0.1:{}", settings.socks5_proxy_port)
             .parse()
             .map_err(|_| LoomError::Config("Invalid SOCKS5 proxy port".into()))?;
+        // Bind BOTH sockets synchronously so port conflicts surface immediately instead of
+        // silently failing inside a spawned task.
+        let std_http = std::net::TcpListener::bind(http_addr).map_err(|e| {
+            LoomError::Network(format!(
+                "Could not bind HTTP proxy on {http_addr} ({e}). Check if another app uses this port."
+            ))
+        })?;
+        std_http.set_nonblocking(true)?;
+        let http_listener = TcpListener::from_std(std_http)?;
+
+        let std_socks = std::net::TcpListener::bind(socks_addr).map_err(|e| {
+            LoomError::Network(format!(
+                "Could not bind SOCKS5 proxy on {socks_addr} ({e}). Check if another app uses this port."
+            ))
+        })?;
+        std_socks.set_nonblocking(true)?;
+        let socks_listener = TcpListener::from_std(std_socks)?;
+
         self.sync_proxy_choices();
 
         let (stop_tx, stop_rx) = watch::channel(false);
         let p_http = self.proxy.clone();
         let rx_http = stop_rx.clone();
         tokio::spawn(async move {
-            let _ = p_http.run_http_proxy(http_addr, rx_http).await;
+            let _ = p_http.serve_http_listener(http_listener, rx_http).await;
         });
         let p_socks = self.proxy.clone();
         tokio::spawn(async move {
-            let _ = p_socks.run_socks5_proxy(socks_addr, stop_rx).await;
+            let _ = p_socks.serve_socks5_listener(socks_listener, stop_rx).await;
         });
 
         *guard = Some(ProxyRuntime {
@@ -1067,7 +1101,7 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
         }
         ("POST", "/api/system-proxy") => {
             let want = body.contains("\"enabled\":true");
-            match state.set_system_proxy_enabled(want) {
+            match state.set_system_proxy_enabled(want).await {
                 Ok(active) => {
                     let resp = format!("{{\"active\":{active}}}");
                     write_resp(&mut stream, "200 OK", "application/json", &resp).await

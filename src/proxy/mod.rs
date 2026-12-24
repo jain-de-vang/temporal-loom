@@ -24,6 +24,7 @@ const MAX_RECENT_FLOWS: usize = 25;
 const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
 
 /// Scheduling policy for the local multi-WAN load balancer proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -421,7 +422,23 @@ impl MultiWanProxy {
         port: u16,
     ) -> LoomResult<(TcpStream, Arc<AdapterCounters>)> {
         let target = format!("{host}:{port}");
-        let addr = resolve_ipv4(host, port, self.connect_timeout).await?;
+        let addr = match resolve_ipv4(host, port, self.connect_timeout).await {
+            Ok(a) => a,
+            Err(err) => {
+                self.logs
+                    .warn("proxy", format!("DNS failed for {target}: {err}"));
+                self.record_flow(
+                    protocol,
+                    target,
+                    "dns".into(),
+                    "-".into(),
+                    None,
+                    false,
+                    "DNS_ERR",
+                );
+                return Err(err);
+            }
+        };
         let candidates = self.ordered_candidates_for(host);
         if candidates.is_empty() {
             return Err(LoomError::NoAdapters(
@@ -533,12 +550,23 @@ impl MultiWanProxy {
         self.active_conns.fetch_sub(1, Ordering::Relaxed);
     }
 
+    /// Binds the HTTP/CONNECT listener immediately (returning bind errors synchronously),
+    /// then serves clients until `stop_rx` becomes true.
     pub async fn run_http_proxy(
         self,
         bind_addr: SocketAddr,
-        mut stop_rx: watch::Receiver<bool>,
+        stop_rx: watch::Receiver<bool>,
     ) -> LoomResult<()> {
         let listener = TcpListener::bind(bind_addr).await?;
+        self.serve_http_listener(listener, stop_rx).await
+    }
+
+    pub async fn serve_http_listener(
+        self,
+        listener: TcpListener,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> LoomResult<()> {
+        let bind_addr = listener.local_addr()?;
         self.logs.info(
             "proxy",
             format!("HTTP/CONNECT proxy listening on {bind_addr}"),
@@ -556,102 +584,207 @@ impl MultiWanProxy {
             };
             let proxy = self.clone();
             tokio::spawn(async move {
-                let _ = proxy.handle_http_client(client).await;
+                if let Err(err) = proxy.handle_http_client(client).await {
+                    proxy
+                        .logs
+                        .warn("proxy", format!("HTTP client error: {err}"));
+                }
             });
         }
         self.logs.info("proxy", "HTTP/CONNECT proxy stopped");
         Ok(())
     }
 
+    async fn send_http_error(client: &mut TcpStream, status: &str, msg: &str) {
+        let body = format!("{status}\r\n{msg}\r\n");
+        let resp = format!(
+            "HTTP/1.1 {status}\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        let _ = client.write_all(resp.as_bytes()).await;
+        let _ = client.shutdown().await;
+    }
+
     async fn handle_http_client(&self, mut client: TcpStream) -> LoomResult<()> {
-        let mut buf = vec![0u8; 8192];
-        let mut filled = 0usize;
-        let header_end = tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
+        let _ = client.set_nodelay(true);
+        let mut buf = Vec::with_capacity(8192);
+        let mut tmp = [0u8; 4096];
+        let header_end = match tokio::time::timeout(HANDSHAKE_TIMEOUT, async {
             loop {
-                if filled >= buf.len() {
-                    return Err(LoomError::Http("HTTP proxy header too large".into()));
+                if buf.len() >= MAX_HTTP_HEADER_BYTES {
+                    return Err("HEADER_TOO_LARGE");
                 }
-                let n = client.read(&mut buf[filled..]).await?;
+                let n = client.read(&mut tmp).await.map_err(|_| "READ_ERR")?;
                 if n == 0 {
-                    return Err(LoomError::Network("Client closed before headers".into()));
+                    return Err("EMPTY_CLOSE");
                 }
-                filled += n;
-                if let Some(pos) = find_double_crlf(&buf[..filled]) {
+                buf.extend_from_slice(&tmp[..n]);
+                if let Some(pos) = find_double_crlf(&buf) {
                     return Ok(pos);
                 }
             }
         })
         .await
-        .map_err(|_| LoomError::Network("HTTP proxy handshake timed out".into()))??;
+        {
+            Ok(Ok(pos)) => pos,
+            Ok(Err("HEADER_TOO_LARGE")) => {
+                Self::send_http_error(
+                    &mut client,
+                    "431 Request Header Fields Too Large",
+                    "HTTP headers exceeded 64 KiB limit.",
+                )
+                .await;
+                return Err(LoomError::Http("HTTP proxy header exceeded 64 KiB".into()));
+            }
+            Ok(Err("EMPTY_CLOSE")) => return Ok(()),
+            Ok(Err(_)) => return Ok(()),
+            Err(_) => {
+                Self::send_http_error(
+                    &mut client,
+                    "408 Request Timeout",
+                    "Timed out waiting for HTTP request headers.",
+                )
+                .await;
+                return Err(LoomError::Network("HTTP proxy handshake timed out".into()));
+            }
+        };
 
         let header_text = String::from_utf8_lossy(&buf[..header_end]);
         let mut lines = header_text.lines();
-        let request_line = lines
-            .next()
-            .ok_or_else(|| LoomError::Http("Empty HTTP proxy request".into()))?;
+        let Some(request_line) = lines.next() else {
+            Self::send_http_error(&mut client, "400 Bad Request", "Empty request line.").await;
+            return Err(LoomError::Http("Empty HTTP proxy request".into()));
+        };
         let mut parts = request_line.split_whitespace();
         let method = parts.next().unwrap_or("");
         let target = parts.next().unwrap_or("");
         let version = parts.next().unwrap_or("HTTP/1.1");
+        if method.is_empty() || target.is_empty() {
+            Self::send_http_error(&mut client, "400 Bad Request", "Malformed request line.").await;
+            return Err(LoomError::Http(format!(
+                "Malformed request line: {request_line}"
+            )));
+        }
 
         if method.eq_ignore_ascii_case("CONNECT") {
-            let (host, port) = parse_host_port(target, 443)?;
+            let (host, port) = match parse_host_port(target, 443) {
+                Ok(hp) => hp,
+                Err(err) => {
+                    Self::send_http_error(&mut client, "400 Bad Request", &err.to_string()).await;
+                    return Err(err);
+                }
+            };
             match self.dial_with_failover("CONNECT", &host, port).await {
-                Ok((remote, counters)) => {
+                Ok((mut remote, counters)) => {
                     client
                         .write_all(b"HTTP/1.1 200 Connection Established\r\n\r\n")
                         .await?;
+                    // Forward any pipelined client bytes that arrived in the same packet.
+                    if buf.len() > header_end {
+                        remote.write_all(&buf[header_end..]).await?;
+                        counters
+                            .tx_bytes
+                            .fetch_add((buf.len() - header_end) as u64, Ordering::Relaxed);
+                    }
                     self.relay(client, remote, counters).await;
                 }
-                Err(_) => {
-                    let _ = client
-                        .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                        .await;
+                Err(err) => {
+                    Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
                 }
             }
             return Ok(());
         }
 
-        let stripped = target
-            .strip_prefix("http://")
-            .ok_or_else(|| LoomError::Http(format!("Unsupported proxy target: {target}")))?;
-        let (authority, path) = match stripped.find('/') {
-            Some(idx) => (&stripped[..idx], &stripped[idx..]),
-            None => (stripped, "/"),
+        // Collect headers once so we can support both absolute-URI and origin-form HTTP requests.
+        let mut host_header: Option<String> = None;
+        let mut forward_headers: Vec<String> = Vec::new();
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once(':') {
+                let kl = k.trim().to_ascii_lowercase();
+                if kl == "host" {
+                    host_header = Some(v.trim().to_string());
+                }
+                if kl == "proxy-connection"
+                    || kl == "proxy-authorization"
+                    || kl == "connection"
+                    || kl == "keep-alive"
+                {
+                    continue;
+                }
+            }
+            forward_headers.push(line.to_string());
+        }
+
+        let (authority, path) = if target.len() >= 7 && target[..7].eq_ignore_ascii_case("http://")
+        {
+            let rest = &target[7..];
+            match rest.find('/') {
+                Some(idx) => (&rest[..idx], &rest[idx..]),
+                None => (rest, "/"),
+            }
+        } else if target.starts_with('/') {
+            match host_header.as_deref() {
+                Some(h) if !h.is_empty() => (h, target),
+                _ => {
+                    Self::send_http_error(
+                        &mut client,
+                        "400 Bad Request",
+                        "Missing Host header on origin-form HTTP request.",
+                    )
+                    .await;
+                    return Err(LoomError::Http("Missing Host header".into()));
+                }
+            }
+        } else {
+            Self::send_http_error(
+                &mut client,
+                "400 Bad Request",
+                &format!("Unsupported proxy target: {target}"),
+            )
+            .await;
+            return Err(LoomError::Http(format!(
+                "Unsupported proxy target: {target}"
+            )));
         };
-        let (host, port) = parse_host_port(authority, 80)?;
+
+        let (host, port) = match parse_host_port(authority, 80) {
+            Ok(hp) => hp,
+            Err(err) => {
+                Self::send_http_error(&mut client, "400 Bad Request", &err.to_string()).await;
+                return Err(err);
+            }
+        };
+
         match self.dial_with_failover("HTTP", &host, port).await {
             Ok((mut remote, counters)) => {
                 let mut rebuilt = format!("{method} {path} {version}\r\n");
-                for line in lines {
-                    if line.is_empty() {
-                        continue;
-                    }
-                    let lower = line.to_ascii_lowercase();
-                    if lower.starts_with("proxy-connection:")
-                        || lower.starts_with("proxy-authorization:")
-                        || lower.starts_with("connection:")
-                        || lower.starts_with("keep-alive:")
-                    {
-                        continue;
-                    }
-                    rebuilt.push_str(line);
+                for line in forward_headers {
+                    rebuilt.push_str(&line);
                     rebuilt.push_str("\r\n");
                 }
                 rebuilt.push_str("Connection: close\r\n\r\n");
-                remote.write_all(rebuilt.as_bytes()).await?;
-                if filled > header_end {
-                    remote.write_all(&buf[header_end..filled]).await?;
+                if let Err(err) = remote.write_all(rebuilt.as_bytes()).await {
+                    Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
+                    return Err(LoomError::Io(err));
                 }
-                counters
-                    .tx_bytes
-                    .fetch_add(rebuilt.len() as u64, Ordering::Relaxed);
+                if buf.len() > header_end {
+                    if let Err(err) = remote.write_all(&buf[header_end..]).await {
+                        Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string())
+                            .await;
+                        return Err(LoomError::Io(err));
+                    }
+                }
+                counters.tx_bytes.fetch_add(
+                    (rebuilt.len() + buf.len().saturating_sub(header_end)) as u64,
+                    Ordering::Relaxed,
+                );
                 self.relay(client, remote, counters).await;
             }
-            Err(_) => {
-                let _ = client
-                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
-                    .await;
+            Err(err) => {
+                Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
             }
         }
         Ok(())
@@ -660,9 +793,18 @@ impl MultiWanProxy {
     pub async fn run_socks5_proxy(
         self,
         bind_addr: SocketAddr,
-        mut stop_rx: watch::Receiver<bool>,
+        stop_rx: watch::Receiver<bool>,
     ) -> LoomResult<()> {
         let listener = TcpListener::bind(bind_addr).await?;
+        self.serve_socks5_listener(listener, stop_rx).await
+    }
+
+    pub async fn serve_socks5_listener(
+        self,
+        listener: TcpListener,
+        mut stop_rx: watch::Receiver<bool>,
+    ) -> LoomResult<()> {
+        let bind_addr = listener.local_addr()?;
         self.logs
             .info("proxy", format!("SOCKS5 proxy listening on {bind_addr}"));
         loop {
@@ -678,7 +820,11 @@ impl MultiWanProxy {
             };
             let proxy = self.clone();
             tokio::spawn(async move {
-                let _ = proxy.handle_socks5_client(client).await;
+                if let Err(err) = proxy.handle_socks5_client(client).await {
+                    proxy
+                        .logs
+                        .warn("proxy", format!("SOCKS5 client error: {err}"));
+                }
             });
         }
         self.logs.info("proxy", "SOCKS5 proxy stopped");
@@ -819,10 +965,65 @@ fn find_double_crlf(buf: &[u8]) -> Option<usize> {
     buf.windows(4).position(|w| w == b"\r\n\r\n").map(|p| p + 4)
 }
 
+/// Verifies that the local HTTP/CONNECT proxy is alive and can actually tunnel to a
+/// real HTTPS target before pointing Windows `HKCU` system proxy settings at it.
+pub async fn verify_proxy_health(proxy_addr: SocketAddr, timeout: Duration) -> LoomResult<()> {
+    let mut stream = tokio::time::timeout(timeout, TcpStream::connect(proxy_addr))
+        .await
+        .map_err(|_| {
+            LoomError::Network(format!("Timed out connecting to local proxy {proxy_addr}"))
+        })?
+        .map_err(|e| {
+            LoomError::Network(format!("Local proxy {proxy_addr} is not reachable: {e}"))
+        })?;
+    let req = b"CONNECT www.cloudflare.com:443 HTTP/1.1\r\nHost: www.cloudflare.com:443\r\n\r\n";
+    stream.write_all(req).await?;
+    let mut buf = [0u8; 512];
+    let n = tokio::time::timeout(timeout, stream.read(&mut buf))
+        .await
+        .map_err(|_| {
+            LoomError::Network("Proxy health check timed out waiting for CONNECT response".into())
+        })??;
+    if n == 0 {
+        return Err(LoomError::Network(
+            "Proxy health check failed: proxy closed connection with empty response.".into(),
+        ));
+    }
+    let text = String::from_utf8_lossy(&buf[..n]);
+    if !text.starts_with("HTTP/1.1 200") && !text.starts_with("HTTP/1.0 200") {
+        let first = text.lines().next().unwrap_or("unknown response");
+        return Err(LoomError::Network(format!(
+            "Proxy health check failed: {first}"
+        )));
+    }
+    let _ = stream.shutdown().await;
+    Ok(())
+}
+
 fn parse_host_port(authority: &str, default_port: u16) -> LoomResult<(String, u16)> {
     let trimmed = authority.trim();
     if trimmed.is_empty() || trimmed.bytes().any(|b| b <= 0x20 || b == 0x7f) {
         return Err(LoomError::Http("Invalid target host".into()));
+    }
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let (host, after) = rest
+            .split_once(']')
+            .ok_or_else(|| LoomError::Http(format!("Invalid IPv6 authority '{authority}'")))?;
+        if host.is_empty() {
+            return Err(LoomError::Http("Empty IPv6 host".into()));
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p_s) = after.strip_prefix(':') {
+            p_s.parse::<u16>()
+                .map_err(|_| LoomError::Http(format!("Invalid port in '{authority}'")))?
+        } else {
+            return Err(LoomError::Http(format!("Invalid authority '{authority}'")));
+        };
+        if port == 0 {
+            return Err(LoomError::Http("Port must be > 0".into()));
+        }
+        return Ok((host.to_string(), port));
     }
     if let Some((host, port_s)) = trimmed.rsplit_once(':') {
         let port = port_s

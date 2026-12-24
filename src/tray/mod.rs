@@ -357,7 +357,7 @@ mod win {
                             let st = ctx.state.clone();
                             let enable = !st.is_system_proxy_active();
                             ctx.rt_handle.spawn(async move {
-                                let _ = st.set_system_proxy_enabled(enable);
+                                let _ = st.set_system_proxy_enabled(enable).await;
                             });
                         }
                         ID_MODE_BALANCED => ctx.state.set_operating_mode(ProxyMode::Balanced),
