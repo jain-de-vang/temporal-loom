@@ -1,7 +1,34 @@
+# Build outputs & packaged artifacts
 /target
 /relay/target
 /dist
+*.exe
+*.zip
+*.msi
+*.pdb
+
+# Temporary downloads, partial files & logs
 *.tlpart
+*.tlmeta
 *.bin
 *.tmp
+*.log
+*.bak
+*.old
+
+# Local settings, backups & benchmark outputs
 *.json
+
+# Credentials, keys & secrets
+.env
+.env.*
+*.pem
+*.key
+*.pfx
+*.p12
+*.kdbx
+*credentials*
+*secret*
+
+# Local one-off scripts
+/controlled_compare.ps1
