@@ -34,6 +34,9 @@ pub struct AppSettings {
     pub manage_system_proxy: bool,
     /// Optional background download rate cap (Mbps) while in Gaming Mode (`0` = unlimited).
     pub gaming_bg_limit_mbps: u32,
+    /// Automatically initialize the Multi-WAN proxy and Windows system proxy on launch
+    /// (separate from "Start with Windows").
+    pub auto_start_proxy_on_launch: bool,
 }
 
 impl Default for AppSettings {
@@ -59,6 +62,7 @@ impl Default for AppSettings {
             domain_rules: Vec::new(),
             manage_system_proxy: false,
             gaming_bg_limit_mbps: 0,
+            auto_start_proxy_on_launch: true,
         }
     }
 }
@@ -141,7 +145,7 @@ impl AppSettings {
             .map(|(pat, ip)| format!("\"{}={}\"", json_esc(pat), json_esc(ip)))
             .collect();
         format!(
-            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}],\n  \"manage_system_proxy\": {},\n  \"gaming_bg_limit_mbps\": {}\n}}\n",
+            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}],\n  \"manage_system_proxy\": {},\n  \"gaming_bg_limit_mbps\": {},\n  \"auto_start_proxy_on_launch\": {}\n}}\n",
             self.auto_select_adapters,
             enabled.join(", "),
             self.chunk_size_mb,
@@ -160,7 +164,8 @@ impl AppSettings {
             prios.join(", "),
             rules.join(", "),
             self.manage_system_proxy,
-            self.gaming_bg_limit_mbps
+            self.gaming_bg_limit_mbps,
+            self.auto_start_proxy_on_launch
         )
     }
 
@@ -228,6 +233,9 @@ impl AppSettings {
                 }
             }
             s.data_quotas_mb = map;
+        }
+        if let Some(v) = find_bool(text, "auto_start_proxy_on_launch") {
+            s.auto_start_proxy_on_launch = v;
         }
         if let Some(v) = find_u64(text, "gaming_bg_limit_mbps") {
             s.gaming_bg_limit_mbps = (v as u32).min(1000);

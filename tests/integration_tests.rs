@@ -857,8 +857,12 @@ fn settings_round_trip_pretty_and_compact_json() {
     assert_eq!(parsed.chunk_size_mb, 8);
     assert_eq!(parsed.workers_per_adapter, 3);
     assert_eq!(parsed.gaming_bg_limit_mbps, 5);
+    assert!(parsed.auto_start_proxy_on_launch);
     assert_eq!(parsed.data_quotas_mb.get("10.193.238.192"), Some(&500));
     assert_eq!(parsed.download_dir, r"C:\Users\Test\Downloads");
+
+    let disabled = AppSettings::from_json(r#"{"auto_start_proxy_on_launch":false}"#);
+    assert!(!disabled.auto_start_proxy_on_launch);
 
     // Compact single-line JSON (as posted by the desktop UI JS).
     let compact = r#"{"auto_select_adapters":true,"enable_hedging":false,"chunk_size_mb":12,"workers_per_adapter":4,"http_proxy_port":9090,"socks5_proxy_port":1090,"download_dir":"D:\\DL"}"#;

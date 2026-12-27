@@ -121,11 +121,20 @@ pub struct AppState {
     last_io: Arc<Mutex<(Instant, HashMap<String, AdapterIoBytes>)>>,
     tick_counter: Arc<Mutex<u64>>,
     base_url: Arc<RwLock<String>>,
+    proxy_startup_state: Arc<RwLock<String>>,
+    proxy_startup_error: Arc<RwLock<Option<String>>>,
+    auto_start_suppressed: Arc<std::sync::atomic::AtomicBool>,
+    auto_start_in_flight: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl AppState {
     pub fn new() -> Self {
         let settings = AppSettings::load_default();
+        let initial_state = if settings.auto_start_proxy_on_launch {
+            "starting"
+        } else {
+            "idle"
+        };
         let logs = LogBuffer::new();
         let proxy = MultiWanProxy::new(
             Duration::from_secs(settings.connect_timeout_secs),
@@ -147,7 +156,128 @@ impl AppState {
             last_io: Arc::new(Mutex::new((Instant::now(), HashMap::new()))),
             tick_counter: Arc::new(Mutex::new(0)),
             base_url: Arc::new(RwLock::new("http://127.0.0.1:47320/".to_string())),
+            proxy_startup_state: Arc::new(RwLock::new(initial_state.to_string())),
+            proxy_startup_error: Arc::new(RwLock::new(None)),
+            auto_start_suppressed: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            auto_start_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
+    }
+
+    fn set_startup_status(&self, state: &str, err: Option<String>) {
+        if let Ok(mut s) = self.proxy_startup_state.write() {
+            *s = state.to_string();
+        }
+        if let Ok(mut e) = self.proxy_startup_error.write() {
+            *e = err;
+        }
+    }
+
+    pub fn has_healthy_enabled_adapter(&self) -> bool {
+        let settings = self.settings.read().unwrap().clone();
+        self.adapters
+            .read()
+            .map(|list| {
+                list.iter().any(|a| {
+                    a.online
+                        && a.metrics.status != "Offline"
+                        && settings.adapter_is_enabled(&a.adapter.ipv4)
+                })
+            })
+            .unwrap_or(false)
+    }
+
+    /// Safely starts the local proxy and enables the reversible Windows HKCU system proxy
+    /// ONLY after adapter discovery succeeds and the live `CONNECT` health check passes.
+    /// Single-flight guarded and suppressed if the user clicked Stop during this launch.
+    pub async fn maybe_auto_start_proxy(&self) {
+        use std::sync::atomic::Ordering;
+        let auto_enabled = self.settings.read().unwrap().auto_start_proxy_on_launch;
+        if !auto_enabled {
+            if !self.is_proxy_running() {
+                self.set_startup_status("idle", None);
+            }
+            return;
+        }
+        if self.auto_start_suppressed.load(Ordering::SeqCst) || self.is_proxy_running() {
+            return;
+        }
+        if self
+            .auto_start_in_flight
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return;
+        }
+
+        let _guard = AutoStartGuard(Arc::clone(&self.auto_start_in_flight));
+        self.set_startup_status("starting", None);
+
+        if !self.has_healthy_enabled_adapter() {
+            let msg = "No healthy internet adapter available. Waiting to retry automatically."
+                .to_string();
+            self.set_startup_status("waiting_for_adapters", Some(msg.clone()));
+            self.logs.warn("auto-start", msg);
+            return;
+        }
+
+        // Re-check suppression right before binding in case user clicked Stop during discovery.
+        if self.auto_start_suppressed.load(Ordering::SeqCst) {
+            return;
+        }
+
+        match self.start_proxy_internal() {
+            Ok(()) => {}
+            Err(err) => {
+                let msg = err.to_string();
+                self.set_startup_status("error", Some(msg.clone()));
+                self.logs
+                    .error("auto-start", format!("Could not bind local proxy: {msg}"));
+                return;
+            }
+        }
+
+        let port = self.settings.read().unwrap().http_proxy_port;
+        let http_addr_str = format!("127.0.0.1:{port}");
+        let http_addr: SocketAddr = match http_addr_str.parse() {
+            Ok(a) => a,
+            Err(_) => {
+                self.stop_proxy_internal();
+                self.set_startup_status("error", Some("Invalid HTTP proxy port.".into()));
+                return;
+            }
+        };
+
+        if let Err(err) = verify_proxy_health(http_addr, Duration::from_secs(6)).await {
+            self.stop_proxy_internal();
+            let msg =
+                format!("Local proxy health check failed — Windows settings unchanged ({err}).");
+            self.set_startup_status("error", Some(msg.clone()));
+            self.logs.error("auto-start", msg);
+            return;
+        }
+
+        // User may have clicked Stop while the health check was running.
+        if self.auto_start_suppressed.load(Ordering::SeqCst) {
+            self.stop_proxy_internal();
+            return;
+        }
+
+        if let Err(err) = crate::net::sys_proxy::apply_system_proxy(&http_addr_str) {
+            let msg = format!("Proxy ready locally, but Windows proxy apply failed: {err}");
+            self.set_startup_status("error", Some(msg.clone()));
+            self.logs.error("auto-start", msg);
+            return;
+        }
+        {
+            let mut s = self.settings.write().unwrap();
+            s.manage_system_proxy = true;
+            let _ = s.save_default();
+        }
+        self.set_startup_status("ready", None);
+        self.logs.info(
+            "auto-start",
+            format!("Proxy Ready — Windows system proxy active -> {http_addr_str}"),
+        );
     }
 
     pub async fn refresh_adapters(&self) {
@@ -230,6 +360,18 @@ impl AppState {
         };
         if should_rediscover {
             self.refresh_adapters().await;
+            let cur_state = self.proxy_startup_state.read().unwrap().clone();
+            let auto_on = self.settings.read().unwrap().auto_start_proxy_on_launch;
+            let suppressed = self
+                .auto_start_suppressed
+                .load(std::sync::atomic::Ordering::SeqCst);
+            if auto_on
+                && !suppressed
+                && !self.is_proxy_running()
+                && matches!(cur_state.as_str(), "waiting_for_adapters" | "error")
+            {
+                self.maybe_auto_start_proxy().await;
+            }
             return;
         }
         // Fast native iphlpapi.dll GetIfEntry path (zero PowerShell subprocesses on 8 GB laptops).
@@ -428,12 +570,18 @@ impl AppState {
         }
     }
 
-    pub fn toggle_proxy(&self) -> LoomResult<bool> {
+    fn stop_proxy_internal(&self) {
         let mut guard = self.proxy_rt.lock().unwrap();
         if let Some(rt) = guard.take() {
             let _ = rt.stop_tx.send(true);
-            let _ = crate::net::sys_proxy::restore_system_proxy();
-            return Ok(false);
+        }
+        let _ = crate::net::sys_proxy::restore_system_proxy();
+    }
+
+    fn start_proxy_internal(&self) -> LoomResult<()> {
+        let mut guard = self.proxy_rt.lock().unwrap();
+        if guard.is_some() {
+            return Ok(());
         }
         let settings = self.settings.read().unwrap().clone();
         let http_addr: SocketAddr = format!("127.0.0.1:{}", settings.http_proxy_port)
@@ -478,7 +626,29 @@ impl AppState {
             http_addr: http_addr.to_string(),
             socks5_addr: socks_addr.to_string(),
         });
-        Ok(true)
+        Ok(())
+    }
+
+    pub fn toggle_proxy(&self) -> LoomResult<bool> {
+        if self.is_proxy_running() {
+            // User explicitly stopped the proxy: do NOT auto-restart until next launch.
+            self.auto_start_suppressed
+                .store(true, std::sync::atomic::Ordering::SeqCst);
+            self.stop_proxy_internal();
+            {
+                let mut s = self.settings.write().unwrap();
+                s.manage_system_proxy = false;
+                let _ = s.save_default();
+            }
+            self.set_startup_status("stopped_by_user", None);
+            Ok(false)
+        } else {
+            self.auto_start_suppressed
+                .store(false, std::sync::atomic::Ordering::SeqCst);
+            self.start_proxy_internal()?;
+            self.set_startup_status("ready", None);
+            Ok(true)
+        }
     }
 
     fn start_download(
@@ -821,9 +991,18 @@ impl AppState {
             .gaming_sticky_alias()
             .map(|s| format!("\"{}\"", json_esc(&s)))
             .unwrap_or_else(|| "null".into());
+        let startup_state = self.proxy_startup_state.read().unwrap().clone();
+        let startup_err_json = self
+            .proxy_startup_error
+            .read()
+            .unwrap()
+            .as_deref()
+            .map(|s| format!("\"{}\"", json_esc(s)))
+            .unwrap_or_else(|| "null".into());
         let _ = write!(
             out,
-            "]}},\"sys_proxy_active\":{sys_proxy_active},\"autostart_enabled\":{autostart_enabled},\"gaming_sticky_alias\":{sticky_json},\"settings\":{},\"logs\":[",
+            "]}},\"sys_proxy_active\":{sys_proxy_active},\"autostart_enabled\":{autostart_enabled},\"gaming_sticky_alias\":{sticky_json},\"proxy_startup_state\":\"{}\",\"proxy_startup_error\":{startup_err_json},\"settings\":{},\"logs\":[",
+            json_esc(&startup_state),
             settings.to_json().trim()
         );
         for (i, l) in logs.iter().rev().take(80).enumerate() {
@@ -847,6 +1026,14 @@ impl AppState {
 impl Default for AppState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+struct AutoStartGuard(Arc<std::sync::atomic::AtomicBool>);
+
+impl Drop for AutoStartGuard {
+    fn drop(&mut self) {
+        self.0.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -922,14 +1109,17 @@ pub async fn run_desktop_server(
     state
         .logs
         .info("app", format!("Temporal Loom desktop UI started on {url}"));
-    state.refresh_adapters().await;
 
-    let monitor_state = state.clone();
+    // Run adapter discovery + automatic proxy startup in the background so `/api/state`
+    // immediately reports "starting" -> "ready" (and UI stays responsive).
+    let init_state = state.clone();
     tokio::spawn(async move {
+        init_state.refresh_adapters().await;
+        init_state.maybe_auto_start_proxy().await;
         let mut interval = tokio::time::interval(Duration::from_secs(2));
         loop {
             interval.tick().await;
-            monitor_state.monitor_tick().await;
+            init_state.monitor_tick().await;
         }
     });
 
@@ -1302,6 +1492,7 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
                 cur.operating_mode = parsed.operating_mode;
                 cur.domain_rules = parsed.domain_rules;
                 cur.gaming_bg_limit_mbps = parsed.gaming_bg_limit_mbps;
+                cur.auto_start_proxy_on_launch = parsed.auto_start_proxy_on_launch;
                 let _ = cur.save_default();
                 changed
             };

@@ -119,6 +119,41 @@ mod win {
     unsafe extern "system" {
         fn GetModuleHandleW(name: *const u16) -> isize;
         fn GetConsoleWindow() -> isize;
+        fn CreateMutexW(
+            attrs: *mut std::ffi::c_void,
+            initial_owner: i32,
+            name: *const u16,
+        ) -> isize;
+        fn GetLastError() -> u32;
+        fn CloseHandle(handle: isize) -> i32;
+    }
+
+    pub struct SingleInstanceGuard(isize);
+
+    impl Drop for SingleInstanceGuard {
+        fn drop(&mut self) {
+            if self.0 != 0 {
+                unsafe {
+                    let _ = CloseHandle(self.0);
+                }
+            }
+        }
+    }
+
+    pub fn try_acquire_single_instance() -> Option<SingleInstanceGuard> {
+        const ERROR_ALREADY_EXISTS: u32 = 183;
+        let name = wide("Local\\TemporalLoomTraySingleInstance");
+        let handle = unsafe { CreateMutexW(ptr::null_mut(), 0, name.as_ptr()) };
+        if handle == 0 {
+            return Some(SingleInstanceGuard(0));
+        }
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(SingleInstanceGuard(handle))
     }
 
     #[link(name = "user32")]
@@ -492,6 +527,18 @@ pub async fn run_tray_app(
     cancel_tx: watch::Sender<bool>,
     cancel_rx: watch::Receiver<bool>,
 ) -> LoomResult<()> {
+    // Prevent duplicate background tray/proxy instances on the default port.
+    let _instance_guard = if preferred_port == 47320 {
+        match win::try_acquire_single_instance() {
+            Some(g) => Some(g),
+            None => {
+                eprintln!("Temporal Loom is already running in the system tray.");
+                return Ok(());
+            }
+        }
+    } else {
+        None
+    };
     let (state, base_url, server_handle) =
         run_desktop_server(preferred_port, cancel_rx.clone()).await?;
     if open_popup_on_start {

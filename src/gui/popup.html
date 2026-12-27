@@ -126,17 +126,25 @@ async function poll(){
     $('subTxt').textContent = 'v'+d.version + (d.sys_proxy_active ? ' · System Proxy ON' : '') + stickyTxt;
     $('gamingLimitRow').style.display = d.settings.operating_mode === 'gaming' ? 'flex' : 'none';
     const running = d.proxy.running;
+    const sState = d.proxy_startup_state || 'idle';
     const badge = $('statusBadge');
-    if(running && d.sys_proxy_active){
-      badge.className='badge ok'; badge.innerHTML='<span class="dot"></span>Managing Windows';
+    if(sState === 'starting'){
+      badge.className='badge warn'; badge.innerHTML='<span class="dot"></span>Starting...';
+    } else if(sState === 'waiting_for_adapters'){
+      badge.className='badge warn'; badge.innerHTML='<span class="dot"></span>Waiting...';
+    } else if(sState === 'error'){
+      badge.className='badge warn'; badge.innerHTML='<span class="dot"></span>Error';
     } else if(running){
-      badge.className='badge warn'; badge.innerHTML='<span class="dot"></span>Proxy Ready';
+      badge.className='badge ok'; badge.innerHTML='<span class="dot"></span>Proxy Ready';
     } else {
-      badge.className='badge idle'; badge.innerHTML='<span class="dot"></span>Monitoring';
+      badge.className='badge idle'; badge.innerHTML='<span class="dot"></span>Stopped';
     }
     const sb = $('startBtn');
-    sb.textContent = running ? 'Stop' : 'Start';
+    sb.textContent = running ? 'Stop' : (sState === 'starting' ? 'Starting...' : 'Start');
     sb.className = 'btn ' + (running ? 'stop' : 'primary');
+    $('honestNote').textContent = d.proxy_startup_error
+      ? d.proxy_startup_error
+      : 'Load-balances separate connections across healthy adapters. True single-stream bonding requires a remote relay.';
 
     $('rxVal').textContent = fmt(d.total_rx_bps);
     $('rxMbps').textContent = mbps(d.total_rx_bps);

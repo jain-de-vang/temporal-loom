@@ -235,6 +235,7 @@ code{background:#0e1522;padding:2px 6px;border-radius:6px;font-size:12px;color:#
     <div class="grid cols-2" style="margin-bottom:16px">
       <div class="card">
         <h3 style="margin:0 0 12px">Settings</h3>
+        <div class="switch-row"><span>Auto-start Multi-WAN proxy on launch (separate from Start with Windows)</span><input id="setAutoStartProxy" type="checkbox" /></div>
         <div class="switch-row"><span>Automatic adapter selection</span><input id="setAuto" type="checkbox" /></div>
         <div class="switch-row"><span>Tail-chunk hedging</span><input id="setHedge" type="checkbox" /></div>
         <div class="switch-row"><span>Ultra-slow peer gating (&lt;10%)</span><input id="setGate" type="checkbox" /></div>
@@ -355,8 +356,23 @@ async function poll(){
     const d=await api('/api/state');
     $('verLabel').textContent='v'+d.version;
     const proxyRunning=d.proxy.running;
-    $('engineBadge').className='badge '+(proxyRunning?'healthy':'info');
-    $('engineBadge').innerHTML=`<span class="dot"></span>${proxyRunning?'Load Balancer Active':'Monitoring'}`;
+    const sState=d.proxy_startup_state||'idle';
+    if(sState==='starting'){
+      $('engineBadge').className='badge fair';
+      $('engineBadge').innerHTML='<span class="dot"></span>Starting...';
+    }else if(sState==='waiting_for_adapters'){
+      $('engineBadge').className='badge fair';
+      $('engineBadge').innerHTML='<span class="dot"></span>Waiting for adapters...';
+    }else if(sState==='error'){
+      $('engineBadge').className='badge offline';
+      $('engineBadge').innerHTML='<span class="dot"></span>Startup Error';
+    }else if(proxyRunning){
+      $('engineBadge').className='badge healthy';
+      $('engineBadge').innerHTML='<span class="dot"></span>Proxy Ready';
+    }else{
+      $('engineBadge').className='badge info';
+      $('engineBadge').innerHTML='<span class="dot"></span>Stopped';
+    }
     $('toggleProxyBtn').textContent=proxyRunning?'Stop Load Balancer':'Start Load Balancer';
     $('toggleProxyBtn').className='btn '+(proxyRunning?'danger':'primary');
     $('proxyTabToggleBtn').textContent=proxyRunning?'Stop Proxy':'Start Proxy';
@@ -452,6 +468,7 @@ async function poll(){
     ).join(''):'<tr><td colspan="6" style="color:var(--muted)">Start the proxy and send traffic to inspect per-connection routing.</td></tr>';
 
     if(!settingsLoaded){
+      $('setAutoStartProxy').checked=d.settings.auto_start_proxy_on_launch!==false;
       $('setAuto').checked=d.settings.auto_select_adapters;
       $('setHedge').checked=d.settings.enable_hedging;
       $('setGate').checked=d.settings.enable_asymmetry_gating;
@@ -523,6 +540,7 @@ $('openFolderBtn').onclick=async()=>{await api('/api/open-folder',{method:'POST'
 $('clearLogsBtn').onclick=async()=>{await api('/api/logs/clear',{method:'POST'});poll();};
 $('saveSettingsBtn').onclick=async()=>{
   const payload={
+    auto_start_proxy_on_launch:$('setAutoStartProxy').checked,
     auto_select_adapters:$('setAuto').checked,
     enable_hedging:$('setHedge').checked,
     enable_asymmetry_gating:$('setGate').checked,
