@@ -103,18 +103,13 @@ async fn spawn_test_server(
                     let req = String::from_utf8_lossy(&buf[..n]);
                     let mut range_header: Option<(u64, u64)> = None;
                     for line in req.lines() {
-                        if let Some((k, v)) = line.split_once(':') {
-                            if k.eq_ignore_ascii_case("range") {
-                                if let Some(spec) = v.trim().strip_prefix("bytes=") {
-                                    if let Some((s, e)) = spec.split_once('-') {
-                                        if let (Ok(start), Ok(end)) =
-                                            (s.parse::<u64>(), e.parse::<u64>())
-                                        {
-                                            range_header = Some((start, end));
-                                        }
-                                    }
-                                }
-                            }
+                        if let Some((k, v)) = line.split_once(':')
+                            && k.eq_ignore_ascii_case("range")
+                            && let Some(spec) = v.trim().strip_prefix("bytes=")
+                            && let Some((s, e)) = spec.split_once('-')
+                            && let (Ok(start), Ok(end)) = (s.parse::<u64>(), e.parse::<u64>())
+                        {
+                            range_header = Some((start, end));
                         }
                     }
 
@@ -143,14 +138,14 @@ async fn spawn_test_server(
                             break;
                         }
                     } else {
-                        if let Some((threshold, new_total)) = behavior.send_416_new_total_after {
-                            if req_num >= threshold {
-                                let resp = format!(
-                                    "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{new_total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                                );
-                                let _ = socket.write_all(resp.as_bytes()).await;
-                                break;
-                            }
+                        if let Some((threshold, new_total)) = behavior.send_416_new_total_after
+                            && req_num >= threshold
+                        {
+                            let resp = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{new_total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = socket.write_all(resp.as_bytes()).await;
+                            break;
                         }
                         let rem_fail = behavior.fail_first_n_range_reqs.load(Ordering::SeqCst);
                         if rem_fail > 0
@@ -844,13 +839,16 @@ fn windows_pinned_tcp_connect_loopback() {
 fn settings_round_trip_pretty_and_compact_json() {
     use temporal_loom::settings::AppSettings;
 
-    let mut s = AppSettings::default();
-    s.auto_select_adapters = false;
-    s.enabled_adapter_ips = vec!["192.168.10.5".into(), "10.193.238.192".into()];
-    s.chunk_size_mb = 8;
-    s.workers_per_adapter = 3;
+    let mut s = AppSettings {
+        auto_select_adapters: false,
+        enabled_adapter_ips: vec!["192.168.10.5".into(), "10.193.238.192".into()],
+        chunk_size_mb: 8,
+        workers_per_adapter: 3,
+        download_dir: r"C:\Users\Test\Downloads".into(),
+        gaming_bg_limit_mbps: 5,
+        ..Default::default()
+    };
     s.data_quotas_mb.insert("10.193.238.192".into(), 500);
-    s.download_dir = r"C:\Users\Test\Downloads".into();
 
     let pretty = s.to_json();
     let parsed = AppSettings::from_json(&pretty);
@@ -858,6 +856,7 @@ fn settings_round_trip_pretty_and_compact_json() {
     assert_eq!(parsed.enabled_adapter_ips.len(), 2);
     assert_eq!(parsed.chunk_size_mb, 8);
     assert_eq!(parsed.workers_per_adapter, 3);
+    assert_eq!(parsed.gaming_bg_limit_mbps, 5);
     assert_eq!(parsed.data_quotas_mb.get("10.193.238.192"), Some(&500));
     assert_eq!(parsed.download_dir, r"C:\Users\Test\Downloads");
 
@@ -915,10 +914,10 @@ fn proxy_http_connect_and_socks5_with_automatic_failover() {
                 };
                 tokio::spawn(async move {
                     let mut buf = [0u8; 64];
-                    if let Ok(n) = s.read(&mut buf).await {
-                        if n > 0 {
-                            let _ = s.write_all(&buf[..n]).await;
-                        }
+                    if let Ok(n) = s.read(&mut buf).await
+                        && n > 0
+                    {
+                        let _ = s.write_all(&buf[..n]).await;
                     }
                 });
             }
@@ -1554,4 +1553,95 @@ fn proxy_survives_adapter_disconnect_all_offline_and_reconnect() {
         let _ = ptask.await;
         srv_task.abort();
     });
+}
+
+#[test]
+fn gaming_mode_anti_flap_hysteresis_and_bulk_host_detection() {
+    use temporal_loom::logs::LogBuffer;
+    use temporal_loom::proxy::{
+        MultiWanProxy, ProxyAdapterChoice, ProxyMode, is_bulk_download_host,
+    };
+
+    assert!(is_bulk_download_host("cache1.steamcontent.com"));
+    assert!(is_bulk_download_host("speed.cloudflare.com"));
+    assert!(is_bulk_download_host("fsn1-speed.hetzner.com"));
+    assert!(!is_bulk_download_host("www.google.com"));
+    assert!(!is_bulk_download_host("brave.com"));
+
+    let mut jio = loopback_adapter("Ethernet 2");
+    jio.ipv4 = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1));
+    let mut wifi = loopback_adapter("Wi-Fi");
+    wifi.ipv4 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 2));
+
+    let proxy = MultiWanProxy::new(Duration::from_secs(2), LogBuffer::new());
+    proxy.set_mode(ProxyMode::Gaming);
+    proxy.set_gaming_bg_limit_mbps(5);
+
+    // Initial pick: Wi-Fi is lower RTT (30 ms vs 40 ms).
+    proxy.update_adapters(vec![
+        ProxyAdapterChoice {
+            adapter: jio.clone(),
+            egress_ip: Some("1.1.1.1".into()),
+            weight: 1,
+            priority: 1,
+            rtt_ms: Some(40.0),
+        },
+        ProxyAdapterChoice {
+            adapter: wifi.clone(),
+            egress_ip: Some("2.2.2.2".into()),
+            weight: 1,
+            priority: 2,
+            rtt_ms: Some(30.0),
+        },
+    ]);
+    assert_eq!(
+        proxy.preview_route_order("game.example.com")[0].alias,
+        "Wi-Fi"
+    );
+    assert_eq!(proxy.gaming_sticky_alias().as_deref(), Some("Wi-Fi"));
+
+    // Small jitter reversal (Wi-Fi 35 ms vs Jio 31 ms) MUST NOT flap away from sticky Wi-Fi!
+    proxy.update_adapters(vec![
+        ProxyAdapterChoice {
+            adapter: jio.clone(),
+            egress_ip: Some("1.1.1.1".into()),
+            weight: 1,
+            priority: 1,
+            rtt_ms: Some(31.0),
+        },
+        ProxyAdapterChoice {
+            adapter: wifi.clone(),
+            egress_ip: Some("2.2.2.2".into()),
+            weight: 1,
+            priority: 2,
+            rtt_ms: Some(35.0),
+        },
+    ]);
+    assert_eq!(
+        proxy.preview_route_order("game.example.com")[0].alias,
+        "Wi-Fi"
+    );
+
+    // Meaningful degradation (Wi-Fi 120 ms vs Jio 25 ms: >15 ms AND >20% worse) MUST switch!
+    proxy.update_adapters(vec![
+        ProxyAdapterChoice {
+            adapter: jio,
+            egress_ip: Some("1.1.1.1".into()),
+            weight: 1,
+            priority: 1,
+            rtt_ms: Some(25.0),
+        },
+        ProxyAdapterChoice {
+            adapter: wifi,
+            egress_ip: Some("2.2.2.2".into()),
+            weight: 1,
+            priority: 2,
+            rtt_ms: Some(120.0),
+        },
+    ]);
+    assert_eq!(
+        proxy.preview_route_order("game.example.com")[0].alias,
+        "Ethernet 2"
+    );
+    assert_eq!(proxy.gaming_sticky_alias().as_deref(), Some("Ethernet 2"));
 }

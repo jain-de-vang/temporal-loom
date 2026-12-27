@@ -14,6 +14,7 @@ use std::sync::Arc;
 use tokio::sync::watch;
 
 #[cfg(windows)]
+#[allow(clippy::upper_case_acronyms)]
 mod win {
     use super::*;
     use std::ffi::OsStr;

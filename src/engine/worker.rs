@@ -234,15 +234,13 @@ async fn execute_chunk(ctx: &WorkerContext, mut task: ChunkTask) -> LoomResult<O
             .headers()
             .get(CONTENT_RANGE)
             .and_then(|v| v.to_str().ok())
+            && let Some(new_total) = parse_unsatisfiable_total(raw_cr)
+            && new_total != ctx.remote.total_size
         {
-            if let Some(new_total) = parse_unsatisfiable_total(raw_cr) {
-                if new_total != ctx.remote.total_size {
-                    return Err(LoomError::ValidatorMismatch(format!(
-                        "Remote file size changed from {} to {new_total} (HTTP 416)",
-                        ctx.remote.total_size
-                    )));
-                }
-            }
+            return Err(LoomError::ValidatorMismatch(format!(
+                "Remote file size changed from {} to {new_total} (HTTP 416)",
+                ctx.remote.total_size
+            )));
         }
         return Err(LoomError::Http(format!(
             "{} returned HTTP 416 Range Not Satisfiable",
@@ -291,29 +289,26 @@ async fn execute_chunk(ctx: &WorkerContext, mut task: ChunkTask) -> LoomResult<O
         }
     }
 
-    if let Some(expected_etag) = &ctx.remote.etag {
-        if let Some(got_etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok()) {
-            if got_etag.trim() != expected_etag.trim() {
-                return Err(LoomError::ValidatorMismatch(format!(
-                    "ETag changed from {expected_etag} to {}",
-                    got_etag.trim()
-                )));
-            }
-        }
+    if let Some(expected_etag) = &ctx.remote.etag
+        && let Some(got_etag) = resp.headers().get(ETAG).and_then(|v| v.to_str().ok())
+        && got_etag.trim() != expected_etag.trim()
+    {
+        return Err(LoomError::ValidatorMismatch(format!(
+            "ETag changed from {expected_etag} to {}",
+            got_etag.trim()
+        )));
     }
-    if let Some(expected_lm) = &ctx.remote.last_modified {
-        if let Some(got_lm) = resp
+    if let Some(expected_lm) = &ctx.remote.last_modified
+        && let Some(got_lm) = resp
             .headers()
             .get(LAST_MODIFIED)
             .and_then(|v| v.to_str().ok())
-        {
-            if got_lm.trim() != expected_lm.trim() {
-                return Err(LoomError::ValidatorMismatch(format!(
-                    "Last-Modified changed from {expected_lm} to {}",
-                    got_lm.trim()
-                )));
-            }
-        }
+        && got_lm.trim() != expected_lm.trim()
+    {
+        return Err(LoomError::ValidatorMismatch(format!(
+            "Last-Modified changed from {expected_lm} to {}",
+            got_lm.trim()
+        )));
     }
 
     let raw_cr = resp

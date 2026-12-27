@@ -184,7 +184,7 @@ mod win {
         if rc != ERROR_SUCCESS || vtype != REG_SZ || len == 0 {
             return None;
         }
-        let mut buf = vec![0u16; (len as usize + 1) / 2];
+        let mut buf = vec![0u16; (len as usize).div_ceil(2)];
         let rc = unsafe {
             RegQueryValueExW(
                 hkey,
@@ -284,10 +284,10 @@ mod win {
             unsafe {
                 let _ = RegCloseKey(hkey);
             }
-            if let Some(parent) = bp.parent() {
-                if !parent.as_os_str().is_empty() {
-                    fs::create_dir_all(parent)?;
-                }
+            if let Some(parent) = bp.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
             }
             fs::write(&bp, backup.to_json())?;
         }

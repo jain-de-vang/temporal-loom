@@ -177,12 +177,12 @@ Get-NetAdapter | Where-Object { $_.Status -ne 'Up' } | ForEach-Object {
         let mut ipv6_addrs = Vec::new();
         for tok in parts[9].split(',') {
             let cleaned = tok.split('%').next().unwrap_or(tok).trim();
-            if let Ok(v6) = cleaned.parse::<Ipv6Addr>() {
-                if is_usable_ipv6(v6) {
-                    let addr = IpAddr::V6(v6);
-                    if !ipv6_addrs.contains(&addr) {
-                        ipv6_addrs.push(addr);
-                    }
+            if let Ok(v6) = cleaned.parse::<Ipv6Addr>()
+                && is_usable_ipv6(v6)
+            {
+                let addr = IpAddr::V6(v6);
+                if !ipv6_addrs.contains(&addr) {
+                    ipv6_addrs.push(addr);
                 }
             }
         }
@@ -231,20 +231,21 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
                  gw: &mut Option<IpAddr>,
                  disc: &mut bool,
                  out: &mut Vec<NetworkAdapter>| {
-        if let Some(v4) = ip.take() {
-            if !*disc && is_usable_ipv4(v4) {
-                out.push(NetworkAdapter {
-                    if_index: None,
-                    alias: alias.trim().to_string(),
-                    description: desc.trim().to_string(),
-                    ipv4: IpAddr::V4(v4),
-                    ipv6_addrs: std::mem::take(ipv6s),
-                    gateway: gw.take(),
-                    route_metric: None,
-                    prefix_len: None,
-                    is_up: true,
-                });
-            }
+        if let Some(v4) = ip.take()
+            && !*disc
+            && is_usable_ipv4(v4)
+        {
+            out.push(NetworkAdapter {
+                if_index: None,
+                alias: alias.trim().to_string(),
+                description: desc.trim().to_string(),
+                ipv4: IpAddr::V4(v4),
+                ipv6_addrs: std::mem::take(ipv6s),
+                gateway: gw.take(),
+                route_metric: None,
+                prefix_len: None,
+                is_up: true,
+            });
         }
         alias.clear();
         desc.clear();
@@ -289,10 +290,10 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
             } else if key_clean.starts_with("ipv4 address") || key_clean.starts_with("ipv4-adress")
             {
                 let token = val_clean.split('(').next().unwrap_or(val_clean).trim();
-                if let Ok(v4) = token.parse::<Ipv4Addr>() {
-                    if is_usable_ipv4(v4) {
-                        ip = Some(v4);
-                    }
+                if let Ok(v4) = token.parse::<Ipv4Addr>()
+                    && is_usable_ipv4(v4)
+                {
+                    ip = Some(v4);
                 }
             } else if key_clean.starts_with("ipv6 address") {
                 let token = val_clean
@@ -303,17 +304,17 @@ pub fn parse_ipconfig_all(text: &str) -> Vec<NetworkAdapter> {
                     .next()
                     .unwrap_or(val_clean)
                     .trim();
-                if let Ok(v6) = token.parse::<Ipv6Addr>() {
-                    if is_usable_ipv6(v6) {
-                        ipv6s.push(IpAddr::V6(v6));
-                    }
+                if let Ok(v6) = token.parse::<Ipv6Addr>()
+                    && is_usable_ipv6(v6)
+                {
+                    ipv6s.push(IpAddr::V6(v6));
                 }
-            } else if key_clean == "default gateway" && !val_clean.is_empty() {
-                if let Ok(parsed) = val_clean.parse::<IpAddr>() {
-                    if !parsed.is_unspecified() {
-                        gw = Some(parsed);
-                    }
-                }
+            } else if key_clean == "default gateway"
+                && !val_clean.is_empty()
+                && let Ok(parsed) = val_clean.parse::<IpAddr>()
+                && !parsed.is_unspecified()
+            {
+                gw = Some(parsed);
             }
         }
     }

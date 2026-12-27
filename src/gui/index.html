@@ -253,6 +253,7 @@ code{background:#0e1522;padding:2px 6px;border-radius:6px;font-size:12px;color:#
             <option value="failover">Failover Only (Highest Priority First)</option>
           </select>
         </div>
+        <div class="field"><label>Gaming Mode Background Download Cap (Mbps, 0 = Unlimited)</label><input id="setGamingLimit" type="number" min="0" max="1000" /></div>
         <div class="field"><label>Default Download Folder</label><input id="setDlDir" type="text" /></div>
         <div class="field"><label>Domain Routing Rules (one per line: domain=adapter_ip)</label><textarea id="setRules" rows="3" placeholder="*.example.com=192.168.10.5"></textarea></div>
         <div class="field"><label>Future Relay Endpoint (optional)</label><input id="setRelay" type="text" placeholder="udp://your-vps.example.com:51880" /></div>
@@ -462,6 +463,7 @@ async function poll(){
       $('setDlDir').value=d.settings.download_dir;
       $('dlDir').value=d.settings.download_dir;
       $('setMode').value=d.settings.operating_mode||'balanced';
+      $('setGamingLimit').value=d.settings.gaming_bg_limit_mbps||0;
       $('setRules').value=(d.settings.domain_rules||[]).join('\n');
       $('setRelay').value=d.settings.relay_endpoint;
       settingsLoaded=true;
@@ -531,6 +533,7 @@ $('saveSettingsBtn').onclick=async()=>{
     socks5_proxy_port:Number($('setSocksPort').value)||1080,
     download_dir:$('setDlDir').value.trim(),
     operating_mode:$('setMode').value,
+    gaming_bg_limit_mbps:Number($('setGamingLimit').value)||0,
     domain_rules:$('setRules').value.split('\n').map(s=>s.trim()).filter(Boolean),
     relay_endpoint:$('setRelay').value.trim()
   };

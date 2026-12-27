@@ -15,7 +15,7 @@ pub use discovery::{
 pub use health::{
     AdapterIoBytes, ConnectivityResult, ProbeHistory, StabilityMetrics, check_connectivity_all,
     detect_duplicate_egress, measure_tcp_rtt_pinned, parse_cloudflare_trace,
-    snapshot_adapter_io_counters, snapshot_adapter_rx_bytes,
+    snapshot_adapter_io_counters, snapshot_adapter_io_for, snapshot_adapter_rx_bytes,
 };
 pub use monitor::{AdapterMetricsSnapshot, SpeedMonitor, probe_speeds_concurrent};
 pub use win_bind::{apply_ipv4_unicast_if, connect_tcp_pinned, probe_unicast_if_supported};

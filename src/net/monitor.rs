@@ -91,12 +91,12 @@ impl SpeedMonitor {
     }
 
     pub fn seed_ewma(&self, adapter_index: usize, bytes_per_sec: f64) {
-        if let Some(a) = self.adapters.get(adapter_index) {
-            if let Ok(mut d) = a.dynamic.lock() {
-                d.ewma_bps = bytes_per_sec.max(0.0);
-                if d.ewma_bps > d.peak_bps {
-                    d.peak_bps = d.ewma_bps;
-                }
+        if let Some(a) = self.adapters.get(adapter_index)
+            && let Ok(mut d) = a.dynamic.lock()
+        {
+            d.ewma_bps = bytes_per_sec.max(0.0);
+            if d.ewma_bps > d.peak_bps {
+                d.peak_bps = d.ewma_bps;
             }
         }
     }
@@ -214,11 +214,11 @@ impl SpeedMonitor {
     }
 
     pub fn seed_health(&self, adapter_index: usize, rtt_ms: Option<f64>, packet_loss_pct: f64) {
-        if let Some(a) = self.adapters.get(adapter_index) {
-            if let Ok(mut d) = a.dynamic.lock() {
-                d.rtt_ms = rtt_ms;
-                d.packet_loss_pct = packet_loss_pct.clamp(0.0, 100.0);
-            }
+        if let Some(a) = self.adapters.get(adapter_index)
+            && let Ok(mut d) = a.dynamic.lock()
+        {
+            d.rtt_ms = rtt_ms;
+            d.packet_loss_pct = packet_loss_pct.clamp(0.0, 100.0);
         }
     }
 
@@ -300,12 +300,11 @@ impl SpeedMonitor {
                         d.peak_bps = instant_bps;
                     }
                 }
-            } else if active_mask.get(i).copied().unwrap_or(false) {
-                if let Ok(mut d) = a.dynamic.lock() {
-                    if d.ewma_bps > 0.0 {
-                        d.ewma_bps *= 0.85;
-                    }
-                }
+            } else if active_mask.get(i).copied().unwrap_or(false)
+                && let Ok(mut d) = a.dynamic.lock()
+                && d.ewma_bps > 0.0
+            {
+                d.ewma_bps *= 0.85;
             }
         }
 

@@ -32,6 +32,8 @@ pub struct AppSettings {
     pub domain_rules: Vec<(String, String)>,
     /// Whether the user explicitly opted in to managing Windows HKCU system proxy.
     pub manage_system_proxy: bool,
+    /// Optional background download rate cap (Mbps) while in Gaming Mode (`0` = unlimited).
+    pub gaming_bg_limit_mbps: u32,
 }
 
 impl Default for AppSettings {
@@ -56,6 +58,7 @@ impl Default for AppSettings {
             adapter_priorities: HashMap::new(),
             domain_rules: Vec::new(),
             manage_system_proxy: false,
+            gaming_bg_limit_mbps: 0,
         }
     }
 }
@@ -93,10 +96,10 @@ impl AppSettings {
     }
 
     pub fn save_to(&self, path: &Path) -> LoomResult<()> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         fs::write(path, self.to_json()).map_err(LoomError::Io)
     }
@@ -138,7 +141,7 @@ impl AppSettings {
             .map(|(pat, ip)| format!("\"{}={}\"", json_esc(pat), json_esc(ip)))
             .collect();
         format!(
-            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}],\n  \"manage_system_proxy\": {}\n}}\n",
+            "{{\n  \"auto_select_adapters\": {},\n  \"enabled_adapter_ips\": [{}],\n  \"chunk_size_mb\": {},\n  \"workers_per_adapter\": {},\n  \"connect_timeout_secs\": {},\n  \"stall_timeout_secs\": {},\n  \"enable_hedging\": {},\n  \"enable_asymmetry_gating\": {},\n  \"verify_sha256\": {},\n  \"http_proxy_port\": {},\n  \"socks5_proxy_port\": {},\n  \"download_dir\": \"{}\",\n  \"relay_endpoint\": \"{}\",\n  \"data_quotas_mb\": {{{}}},\n  \"operating_mode\": \"{}\",\n  \"adapter_priorities\": {{{}}},\n  \"domain_rules\": [{}],\n  \"manage_system_proxy\": {},\n  \"gaming_bg_limit_mbps\": {}\n}}\n",
             self.auto_select_adapters,
             enabled.join(", "),
             self.chunk_size_mb,
@@ -156,7 +159,8 @@ impl AppSettings {
             json_esc(&self.operating_mode),
             prios.join(", "),
             rules.join(", "),
-            self.manage_system_proxy
+            self.manage_system_proxy,
+            self.gaming_bg_limit_mbps
         )
     }
 
@@ -187,15 +191,15 @@ impl AppSettings {
         if let Some(v) = find_u64(text, "stall_timeout_secs") {
             s.stall_timeout_secs = v.clamp(2, 60);
         }
-        if let Some(v) = find_u64(text, "http_proxy_port") {
-            if (1024..=65535).contains(&v) {
-                s.http_proxy_port = v as u16;
-            }
+        if let Some(v) = find_u64(text, "http_proxy_port")
+            && (1024..=65535).contains(&v)
+        {
+            s.http_proxy_port = v as u16;
         }
-        if let Some(v) = find_u64(text, "socks5_proxy_port") {
-            if (1024..=65535).contains(&v) {
-                s.socks5_proxy_port = v as u16;
-            }
+        if let Some(v) = find_u64(text, "socks5_proxy_port")
+            && (1024..=65535).contains(&v)
+        {
+            s.socks5_proxy_port = v as u16;
         }
         if let Some(v) = find_str(text, "download_dir") {
             s.download_dir = v;
@@ -215,14 +219,18 @@ impl AppSettings {
             for pair in obj.split(',') {
                 if let Some((ip_s, mb_s)) = pair.split_once(':') {
                     let ip = json_unesc(ip_s.trim().trim_matches('"'));
-                    if let Ok(mb) = mb_s.trim().parse::<u64>() {
-                        if !ip.is_empty() && mb > 0 {
-                            map.insert(ip, mb);
-                        }
+                    if let Ok(mb) = mb_s.trim().parse::<u64>()
+                        && !ip.is_empty()
+                        && mb > 0
+                    {
+                        map.insert(ip, mb);
                     }
                 }
             }
             s.data_quotas_mb = map;
+        }
+        if let Some(v) = find_u64(text, "gaming_bg_limit_mbps") {
+            s.gaming_bg_limit_mbps = (v as u32).min(1000);
         }
         if let Some(v) = find_bool(text, "manage_system_proxy") {
             s.manage_system_proxy = v;
@@ -238,10 +246,11 @@ impl AppSettings {
             for pair in obj.split(',') {
                 if let Some((ip_s, p_s)) = pair.split_once(':') {
                     let ip = json_unesc(ip_s.trim().trim_matches('"'));
-                    if let Ok(p) = p_s.trim().parse::<u16>() {
-                        if !ip.is_empty() && (1..=99).contains(&p) {
-                            map.insert(ip, p);
-                        }
+                    if let Ok(p) = p_s.trim().parse::<u16>()
+                        && !ip.is_empty()
+                        && (1..=99).contains(&p)
+                    {
+                        map.insert(ip, p);
                     }
                 }
             }

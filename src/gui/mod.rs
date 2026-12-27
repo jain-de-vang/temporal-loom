@@ -9,7 +9,7 @@ use crate::logs::LogBuffer;
 use crate::net::{
     AdapterIoBytes, NetworkAdapter, ProbeHistory, StabilityMetrics, check_connectivity_all,
     discover_all_adapters, measure_tcp_rtt_pinned, probe_unicast_if_supported,
-    snapshot_adapter_io_counters,
+    snapshot_adapter_io_counters, snapshot_adapter_io_for,
 };
 use crate::proxy::{
     MultiWanProxy, ProxyAdapterChoice, ProxyDomainRule, ProxyMode, verify_proxy_health,
@@ -92,13 +92,12 @@ impl EventSink for UiEventSink {
             instant_bps,
             simultaneous_pct,
         } = event
+            && let Ok(mut st) = self.dl.lock()
         {
-            if let Ok(mut st) = self.dl.lock() {
-                st.downloaded_bytes = downloaded_bytes;
-                st.total_bytes = total_bytes;
-                st.instant_bps = instant_bps;
-                st.simultaneous_pct = simultaneous_pct;
-            }
+            st.downloaded_bytes = downloaded_bytes;
+            st.total_bytes = total_bytes;
+            st.instant_bps = instant_bps;
+            st.simultaneous_pct = simultaneous_pct;
         }
     }
 }
@@ -159,7 +158,8 @@ impl AppState {
             *d = down;
         }
         let checks = check_connectivity_all(&discovered, Duration::from_secs(5)).await;
-        let existing: HashMap<String, (ProbeHistory, VecDeque<f64>, f64, f64, u64, u64)> = self
+        type SavedAdapterState = (ProbeHistory, VecDeque<f64>, f64, f64, u64, u64);
+        let existing: HashMap<String, SavedAdapterState> = self
             .adapters
             .read()
             .map(|list| {
@@ -226,13 +226,32 @@ impl AppState {
         let should_rediscover = {
             let mut tc = self.tick_counter.lock().unwrap();
             *tc += 1;
-            *tc % 15 == 0
+            (*tc).is_multiple_of(30)
         };
         if should_rediscover {
             self.refresh_adapters().await;
             return;
         }
-        let counters = snapshot_adapter_io_counters();
+        // Fast native iphlpapi.dll GetIfEntry path (zero PowerShell subprocesses on 8 GB laptops).
+        let targets: Vec<(u32, String)> = self
+            .adapters
+            .read()
+            .map(|l| {
+                l.iter()
+                    .filter_map(|a| a.adapter.if_index.map(|idx| (idx, a.adapter.alias.clone())))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let counters = if !targets.is_empty() {
+            let fast = snapshot_adapter_io_for(&targets);
+            if !fast.is_empty() {
+                fast
+            } else {
+                snapshot_adapter_io_counters()
+            }
+        } else {
+            snapshot_adapter_io_counters()
+        };
         let deltas = {
             let mut guard = self.last_io.lock().unwrap();
             let now = Instant::now();
@@ -240,8 +259,9 @@ impl AppState {
             let mut map: HashMap<String, (f64, f64, u64, u64)> = HashMap::new();
             for (name, cur) in &counters {
                 if let Some(prev) = guard.1.get(name) {
-                    let raw_rx = cur.rx_bytes.saturating_sub(prev.rx_bytes);
-                    let raw_tx = cur.tx_bytes.saturating_sub(prev.tx_bytes);
+                    // Use 32-bit wrapping delta when backed by GetIfEntry counters.
+                    let raw_rx = (cur.rx_bytes as u32).wrapping_sub(prev.rx_bytes as u32) as u64;
+                    let raw_tx = (cur.tx_bytes as u32).wrapping_sub(prev.tx_bytes as u32) as u64;
                     let drx = raw_rx as f64 / dt;
                     let dtx = raw_tx as f64 / dt;
                     map.insert(name.clone(), (drx, dtx, raw_rx, raw_tx));
@@ -322,6 +342,8 @@ impl AppState {
         }
         self.proxy
             .set_mode(ProxyMode::from_str_lossy(&settings.operating_mode));
+        self.proxy
+            .set_gaming_bg_limit_mbps(settings.gaming_bg_limit_mbps);
         self.proxy.set_domain_rules(
             settings
                 .domain_rules
@@ -794,9 +816,14 @@ impl AppState {
         }
         let sys_proxy_active = crate::net::sys_proxy::is_system_proxy_active_for(&http_addr);
         let autostart_enabled = crate::net::sys_proxy::is_autostart_enabled();
+        let sticky_json = self
+            .proxy
+            .gaming_sticky_alias()
+            .map(|s| format!("\"{}\"", json_esc(&s)))
+            .unwrap_or_else(|| "null".into());
         let _ = write!(
             out,
-            "]}},\"sys_proxy_active\":{sys_proxy_active},\"autostart_enabled\":{autostart_enabled},\"settings\":{},\"logs\":[",
+            "]}},\"sys_proxy_active\":{sys_proxy_active},\"autostart_enabled\":{autostart_enabled},\"gaming_sticky_alias\":{sticky_json},\"settings\":{},\"logs\":[",
             settings.to_json().trim()
         );
         for (i, l) in logs.iter().rev().take(80).enumerate() {
@@ -814,6 +841,12 @@ impl AppState {
         }
         out.push_str("]}");
         out
+    }
+}
+
+impl Default for AppState {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -1082,6 +1115,27 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
             state.set_operating_mode(ProxyMode::from_str_lossy(&m));
             write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
         }
+        ("POST", "/api/gaming-limit") => {
+            let mbps = extract_json_str(body, "mbps")
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(0)
+                .min(1000);
+            {
+                let mut s = state.settings.write().unwrap();
+                s.gaming_bg_limit_mbps = mbps;
+                let _ = s.save_default();
+            }
+            state.proxy.set_gaming_bg_limit_mbps(mbps);
+            state.logs.info(
+                "gaming",
+                if mbps == 0 {
+                    "Background download limit disabled in Gaming Mode".into()
+                } else {
+                    format!("Gaming Mode background download limit set to {mbps} Mbps")
+                },
+            );
+            write_resp(&mut stream, "200 OK", "application/json", "{\"ok\":true}").await
+        }
         ("POST", "/api/auto-select") => {
             let enabled = body.contains("\"enabled\":true");
             {
@@ -1247,6 +1301,7 @@ async fn handle_http(mut stream: TcpStream, state: AppState) -> LoomResult<()> {
                 cur.relay_endpoint = parsed.relay_endpoint;
                 cur.operating_mode = parsed.operating_mode;
                 cur.domain_rules = parsed.domain_rules;
+                cur.gaming_bg_limit_mbps = parsed.gaming_bg_limit_mbps;
                 let _ = cur.save_default();
                 changed
             };

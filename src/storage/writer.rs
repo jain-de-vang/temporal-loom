@@ -55,10 +55,10 @@ impl ManagedOffsetWriter {
         keep_on_drop: bool,
     ) -> LoomResult<Self> {
         let output_path = output_path.as_ref().to_path_buf();
-        if let Some(parent) = output_path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = output_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
         let part_name = match output_path.file_name() {
             Some(name) => format!("{}.tlpart", name.to_string_lossy()),

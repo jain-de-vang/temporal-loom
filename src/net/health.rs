@@ -76,7 +76,7 @@ impl ProbeHistory {
             Some(0.0)
         };
         let jitter_penalty = jitter.unwrap_or(0.0).min(150.0) * 0.25;
-        let rtt_penalty = (avg_rtt - 50.0).max(0.0).min(400.0) * 0.05;
+        let rtt_penalty = (avg_rtt - 50.0).clamp(0.0, 400.0) * 0.05;
         let loss_penalty = loss_pct * 0.9;
         let score = (100.0 - jitter_penalty - rtt_penalty - loss_penalty)
             .clamp(0.0, 100.0)
@@ -259,6 +259,66 @@ pub fn detect_duplicate_egress(
     warnings
 }
 
+/// Fast, zero-subprocess Windows OS byte counter reader using `iphlpapi.dll` `GetIfEntry`.
+/// Avoids spawning `powershell.exe` every 2 seconds on low-RAM laptops.
+#[cfg(windows)]
+pub fn snapshot_adapter_io_for(targets: &[(u32, String)]) -> HashMap<String, AdapterIoBytes> {
+    #[repr(C)]
+    struct MibIfRow {
+        wsz_name: [u16; 256],
+        dw_index: u32,
+        dw_type: u32,
+        dw_mtu: u32,
+        dw_speed: u32,
+        dw_phys_addr_len: u32,
+        b_phys_addr: [u8; 8],
+        dw_admin_status: u32,
+        dw_oper_status: u32,
+        dw_last_change: u32,
+        dw_in_octets: u32,
+        dw_in_ucast_pkts: u32,
+        dw_in_nucast_pkts: u32,
+        dw_in_discards: u32,
+        dw_in_errors: u32,
+        dw_in_unknown_protos: u32,
+        dw_out_octets: u32,
+        dw_out_ucast_pkts: u32,
+        dw_out_nucast_pkts: u32,
+        dw_out_discards: u32,
+        dw_out_errors: u32,
+        dw_out_qlen: u32,
+        dw_descr_len: u32,
+        b_descr: [u8; 256],
+    }
+
+    #[link(name = "iphlpapi")]
+    unsafe extern "system" {
+        fn GetIfEntry(p_if_row: *mut MibIfRow) -> u32;
+    }
+
+    let mut map = HashMap::with_capacity(targets.len());
+    for (if_index, alias) in targets {
+        let mut row: MibIfRow = unsafe { std::mem::zeroed() };
+        row.dw_index = *if_index;
+        let rc = unsafe { GetIfEntry(&mut row) };
+        if rc == 0 {
+            map.insert(
+                alias.clone(),
+                AdapterIoBytes {
+                    rx_bytes: row.dw_in_octets as u64,
+                    tx_bytes: row.dw_out_octets as u64,
+                },
+            );
+        }
+    }
+    map
+}
+
+#[cfg(not(windows))]
+pub fn snapshot_adapter_io_for(_targets: &[(u32, String)]) -> HashMap<String, AdapterIoBytes> {
+    HashMap::new()
+}
+
 /// Captures OS-level ReceivedBytes and SentBytes per adapter alias on Windows.
 pub fn snapshot_adapter_io_counters() -> HashMap<String, AdapterIoBytes> {
     if !cfg!(windows) {
@@ -280,19 +340,19 @@ Get-NetAdapterStatistics | ForEach-Object {
     let mut map = HashMap::new();
     for line in String::from_utf8_lossy(&output.stdout).lines() {
         let parts: Vec<&str> = line.trim().split('|').collect();
-        if parts.len() >= 3 {
-            if let (Ok(rx), Ok(tx)) = (
+        if parts.len() >= 3
+            && let (Ok(rx), Ok(tx)) = (
                 parts[1].trim().parse::<u64>(),
                 parts[2].trim().parse::<u64>(),
-            ) {
-                map.insert(
-                    parts[0].trim().to_string(),
-                    AdapterIoBytes {
-                        rx_bytes: rx,
-                        tx_bytes: tx,
-                    },
-                );
-            }
+            )
+        {
+            map.insert(
+                parts[0].trim().to_string(),
+                AdapterIoBytes {
+                    rx_bytes: rx,
+                    tx_bytes: tx,
+                },
+            );
         }
     }
     map

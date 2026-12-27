@@ -98,45 +98,42 @@ pub fn build_adapter_client(
 ) -> LoomResult<BoundClient> {
     #[cfg(windows)]
     {
-        if let Some(if_index) = adapter.if_index {
-            if adapter.ipv4.is_ipv4()
-                && !adapter.ipv4.is_loopback()
-                && tokio::runtime::Handle::try_current().is_ok()
-            {
-                match spawn_unicast_if_tunnel(adapter.clone(), if_index, connect_timeout) {
-                    Ok((port, token, guard)) => {
-                        let proxy = Proxy::all(format!("http://127.0.0.1:{port}"))
-                            .map_err(|e| {
-                                LoomError::Network(format!(
-                                    "Failed to configure adapter tunnel: {e}"
-                                ))
-                            })?
-                            .basic_auth("tl", &token);
-                        let client = Client::builder()
-                            .proxy(proxy)
-                            .connect_timeout(connect_timeout)
-                            .read_timeout(stall_timeout)
-                            .tcp_nodelay(true)
-                            .pool_max_idle_per_host(max_workers.max(4))
-                            .pool_idle_timeout(Duration::from_secs(90))
-                            .redirect(Policy::limited(10))
-                            .user_agent(format!("TemporalLoom/{VERSION}"))
-                            .build()
-                            .map_err(|e| {
-                                LoomError::Network(format!(
-                                    "Failed to build IP_UNICAST_IF HTTP client: {e}"
-                                ))
-                            })?;
-                        return Ok(BoundClient {
-                            adapter: adapter.clone(),
-                            client,
-                            strategy: BindingStrategy::LocalIpv4PlusUnicastIf,
-                            _tunnel: Some(guard),
-                        });
-                    }
-                    Err(_) => {
-                        // Fall through cleanly to local_address binding if loopback tunnel fails.
-                    }
+        if let Some(if_index) = adapter.if_index
+            && adapter.ipv4.is_ipv4()
+            && !adapter.ipv4.is_loopback()
+            && tokio::runtime::Handle::try_current().is_ok()
+        {
+            match spawn_unicast_if_tunnel(adapter.clone(), if_index, connect_timeout) {
+                Ok((port, token, guard)) => {
+                    let proxy = Proxy::all(format!("http://127.0.0.1:{port}"))
+                        .map_err(|e| {
+                            LoomError::Network(format!("Failed to configure adapter tunnel: {e}"))
+                        })?
+                        .basic_auth("tl", &token);
+                    let client = Client::builder()
+                        .proxy(proxy)
+                        .connect_timeout(connect_timeout)
+                        .read_timeout(stall_timeout)
+                        .tcp_nodelay(true)
+                        .pool_max_idle_per_host(max_workers.max(4))
+                        .pool_idle_timeout(Duration::from_secs(90))
+                        .redirect(Policy::limited(10))
+                        .user_agent(format!("TemporalLoom/{VERSION}"))
+                        .build()
+                        .map_err(|e| {
+                            LoomError::Network(format!(
+                                "Failed to build IP_UNICAST_IF HTTP client: {e}"
+                            ))
+                        })?;
+                    return Ok(BoundClient {
+                        adapter: adapter.clone(),
+                        client,
+                        strategy: BindingStrategy::LocalIpv4PlusUnicastIf,
+                        _tunnel: Some(guard),
+                    });
+                }
+                Err(_) => {
+                    // Fall through cleanly to local_address binding if loopback tunnel fails.
                 }
             }
         }
@@ -209,7 +206,7 @@ fn random_hex_token() -> String {
 
 fn base64_encode(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity((input.len() + 2) / 3 * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };

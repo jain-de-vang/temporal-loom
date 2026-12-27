@@ -71,8 +71,17 @@ select{background:var(--panel-2);color:var(--text);border:1px solid var(--border
     <span>Mode</span>
     <select id="modeSel">
       <option value="balanced">Balanced (Multi-WAN)</option>
-      <option value="gaming">Gaming (Low Latency)</option>
+      <option value="gaming">Gaming (Sticky Low-Latency)</option>
       <option value="failover">Failover Priority</option>
+    </select>
+  </div>
+  <div class="row" id="gamingLimitRow" style="display:none">
+    <span title="Caps large background/CDN downloads passing through Temporal Loom while gaming">BG download cap</span>
+    <select id="gamingLimitSel">
+      <option value="0">Unlimited</option>
+      <option value="2">2 Mbps</option>
+      <option value="5">5 Mbps</option>
+      <option value="10">10 Mbps</option>
     </select>
   </div>
   <div class="row">
@@ -113,7 +122,9 @@ async function api(url,body){
 async function poll(){
   try{
     const d = await (await fetch('/api/state')).json();
-    $('subTxt').textContent = 'v'+d.version + (d.sys_proxy_active ? ' · System Proxy ON' : '');
+    const stickyTxt = d.gaming_sticky_alias ? ` · Sticky: ${d.gaming_sticky_alias}` : '';
+    $('subTxt').textContent = 'v'+d.version + (d.sys_proxy_active ? ' · System Proxy ON' : '') + stickyTxt;
+    $('gamingLimitRow').style.display = d.settings.operating_mode === 'gaming' ? 'flex' : 'none';
     const running = d.proxy.running;
     const badge = $('statusBadge');
     if(running && d.sys_proxy_active){
@@ -148,6 +159,7 @@ async function poll(){
 
     if(!loaded){
       $('modeSel').value = d.settings.operating_mode || 'balanced';
+      $('gamingLimitSel').value = String(d.settings.gaming_bg_limit_mbps || 0);
       $('autoChk').checked = !!d.settings.auto_select_adapters;
       $('sysProxyChk').checked = !!d.sys_proxy_active;
       $('autostartChk').checked = !!d.autostart_enabled;
@@ -177,6 +189,10 @@ $('dashBtn').onclick = async ()=>{
 };
 $('modeSel').onchange = async ()=>{
   try{ await api('/api/mode',{mode:$('modeSel').value}); toast('Mode updated'); poll(); }
+  catch(e){ toast(e.message); }
+};
+$('gamingLimitSel').onchange = async ()=>{
+  try{ await api('/api/gaming-limit',{mbps:$('gamingLimitSel').value}); toast('Background cap updated'); poll(); }
   catch(e){ toast(e.message); }
 };
 $('autoChk').onchange = async ()=>{

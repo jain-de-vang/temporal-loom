@@ -25,6 +25,31 @@ const DIAL_FAILURE_COOLDOWN: Duration = Duration::from_secs(5);
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
 const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+/// Minimum RTT improvement (both ms AND ratio) required to switch the sticky Gaming Mode link.
+const GAMING_SWITCH_MIN_MS: f64 = 15.0;
+const GAMING_SWITCH_MAX_RATIO: f64 = 0.80;
+/// Downstream threshold after which a proxy flow is treated as a bulk background download
+/// while Gaming Mode's background cap is enabled.
+const GAMING_BULK_THRESHOLD_BYTES: u64 = 4 * 1024 * 1024;
+
+/// Returns true if `host` matches common game-patch / CDN / bulk download endpoints.
+pub fn is_bulk_download_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    [
+        "steamcontent.com",
+        "epicgames.com",
+        "download.epicgames.com",
+        "delivery.mp.microsoft.com",
+        "windowsupdate.com",
+        "speed.cloudflare.com",
+        "speed.hetzner.com",
+        "fsn1-speed.hetzner.com",
+        "ash-speed.hetzner.com",
+        "proof.ovh.net",
+    ]
+    .iter()
+    .any(|pat| h == *pat || h.ends_with(&format!(".{pat}")))
+}
 
 /// Scheduling policy for the local multi-WAN load balancer proxy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,6 +185,8 @@ struct ProxyState {
     mode: ProxyMode,
     domain_rules: Vec<ProxyDomainRule>,
     rr_cursor: usize,
+    gaming_sticky_ip: Option<String>,
+    gaming_bg_limit_mbps: u32,
     counters: HashMap<String, Arc<AdapterCounters>>,
 }
 
@@ -182,6 +209,8 @@ impl MultiWanProxy {
                 mode: ProxyMode::Balanced,
                 domain_rules: Vec::new(),
                 rr_cursor: 0,
+                gaming_sticky_ip: None,
+                gaming_bg_limit_mbps: 0,
                 counters: HashMap::new(),
             })),
             recent_flows: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_RECENT_FLOWS))),
@@ -193,6 +222,7 @@ impl MultiWanProxy {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn record_flow(
         &self,
         protocol: &'static str,
@@ -239,10 +269,10 @@ impl MultiWanProxy {
                         cooldown_until: Mutex::new(None),
                     })
                 });
-                if c.egress_ip.is_some() {
-                    if let Ok(mut e) = entry.egress_ip.lock() {
-                        *e = c.egress_ip.clone();
-                    }
+                if c.egress_ip.is_some()
+                    && let Ok(mut e) = entry.egress_ip.lock()
+                {
+                    *e = c.egress_ip.clone();
                 }
             }
             st.choices = choices;
@@ -251,7 +281,37 @@ impl MultiWanProxy {
 
     pub fn set_mode(&self, mode: ProxyMode) {
         if let Ok(mut st) = self.state.write() {
+            if st.mode != mode && mode != ProxyMode::Gaming {
+                st.gaming_sticky_ip = None;
+            }
             st.mode = mode;
+        }
+    }
+
+    pub fn set_gaming_bg_limit_mbps(&self, mbps: u32) {
+        if let Ok(mut st) = self.state.write() {
+            st.gaming_bg_limit_mbps = mbps;
+        }
+    }
+
+    pub fn gaming_sticky_alias(&self) -> Option<String> {
+        let st = self.state.read().ok()?;
+        if st.mode != ProxyMode::Gaming {
+            return None;
+        }
+        let ip = st.gaming_sticky_ip.as_deref()?;
+        st.choices
+            .iter()
+            .find(|c| c.adapter.ipv4.to_string() == ip)
+            .map(|c| c.adapter.short_label())
+    }
+
+    fn gaming_bg_limit_bps(&self) -> Option<f64> {
+        let st = self.state.read().ok()?;
+        if st.mode == ProxyMode::Gaming && st.gaming_bg_limit_mbps > 0 {
+            Some((st.gaming_bg_limit_mbps as f64 * 1_000_000.0) / 8.0)
+        } else {
+            None
         }
     }
 
@@ -300,6 +360,7 @@ impl MultiWanProxy {
                 v
             }
             (None, ProxyMode::Gaming) => {
+                // Sort by lowest RTT (unknown RTT last), then priority.
                 let mut idxs: Vec<usize> = (0..choice_count).collect();
                 idxs.sort_by(|&a, &b| {
                     let ra = st.choices[a].rtt_ms.unwrap_or(f64::MAX);
@@ -308,7 +369,46 @@ impl MultiWanProxy {
                         .unwrap_or(std::cmp::Ordering::Equal)
                         .then_with(|| st.choices[a].priority.cmp(&st.choices[b].priority))
                 });
-                idxs
+                // Anti-flap hysteresis: keep the current healthy sticky link unless another
+                // healthy adapter is meaningfully faster (>=15 ms AND >=20% lower RTT).
+                let best_healthy = idxs.iter().copied().find(|&i| {
+                    let key = st.choices[i].adapter.ipv4.to_string();
+                    !st.counters
+                        .get(&key)
+                        .map(|cnt| cnt.is_cooling())
+                        .unwrap_or(false)
+                });
+                let sticky_idx = st.gaming_sticky_ip.as_deref().and_then(|ip| {
+                    st.choices.iter().position(|c| {
+                        let key = c.adapter.ipv4.to_string();
+                        key == ip
+                            && !st
+                                .counters
+                                .get(&key)
+                                .map(|cnt| cnt.is_cooling())
+                                .unwrap_or(false)
+                    })
+                });
+                let chosen = match (sticky_idx, best_healthy) {
+                    (Some(si), Some(bi)) if si != bi => {
+                        let s_rtt = st.choices[si].rtt_ms.unwrap_or(f64::MAX);
+                        let b_rtt = st.choices[bi].rtt_ms.unwrap_or(f64::MAX);
+                        let meaningfully_better = b_rtt + GAMING_SWITCH_MIN_MS < s_rtt
+                            && b_rtt < s_rtt * GAMING_SWITCH_MAX_RATIO;
+                        if meaningfully_better { bi } else { si }
+                    }
+                    (Some(si), _) => si,
+                    (None, Some(bi)) => bi,
+                    (None, None) => idxs[0],
+                };
+                st.gaming_sticky_ip = Some(st.choices[chosen].adapter.ipv4.to_string());
+                let mut v = vec![chosen];
+                for i in idxs {
+                    if i != chosen {
+                        v.push(i);
+                    }
+                }
+                v
             }
             (None, ProxyMode::Failover) => {
                 let mut idxs: Vec<usize> = (0..choice_count).collect();
@@ -535,7 +635,13 @@ impl MultiWanProxy {
         Err(last_err.unwrap_or_else(|| LoomError::Network("All proxy adapters failed.".into())))
     }
 
-    async fn relay(&self, client: TcpStream, remote: TcpStream, counters: Arc<AdapterCounters>) {
+    async fn relay(
+        &self,
+        client: TcpStream,
+        remote: TcpStream,
+        counters: Arc<AdapterCounters>,
+        target_host: &str,
+    ) {
         self.active_conns.fetch_add(1, Ordering::Relaxed);
         let (mut cr, mut cw) = client.into_split();
         let (mut rr, mut rw) = remote.into_split();
@@ -548,6 +654,8 @@ impl MultiWanProxy {
         let act_c2r = Arc::clone(&last_activity_ms);
         let act_r2c = last_activity_ms;
         let idle_ms = RELAY_IDLE_TIMEOUT.as_millis() as u64;
+        let known_bulk = is_bulk_download_host(target_host);
+        let pace_proxy = self.clone();
 
         let c2r = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
@@ -574,6 +682,9 @@ impl MultiWanProxy {
 
         let r2c = tokio::spawn(async move {
             let mut buf = [0u8; 32 * 1024];
+            let mut flow_rx = 0u64;
+            let mut pace_started = Instant::now();
+            let mut paced_bytes = 0u64;
             loop {
                 match tokio::time::timeout(Duration::from_secs(30), rr.read(&mut buf)).await {
                     Ok(Ok(n)) if n > 0 => {
@@ -581,7 +692,27 @@ impl MultiWanProxy {
                         if cw.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
+                        flow_rx = flow_rx.saturating_add(n as u64);
                         rx_cnt.rx_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                        // Optional Gaming Mode background download pacing (never throttles
+                        // small interactive flows).
+                        if (known_bulk || flow_rx > GAMING_BULK_THRESHOLD_BYTES)
+                            && let Some(limit_bps) = pace_proxy.gaming_bg_limit_bps()
+                        {
+                            paced_bytes = paced_bytes.saturating_add(n as u64);
+                            let expected_secs = paced_bytes as f64 / limit_bps;
+                            let elapsed_secs = pace_started.elapsed().as_secs_f64();
+                            if expected_secs > elapsed_secs {
+                                let sleep_ms = ((expected_secs - elapsed_secs) * 1000.0).min(250.0);
+                                if sleep_ms >= 2.0 {
+                                    tokio::time::sleep(Duration::from_millis(sleep_ms as u64))
+                                        .await;
+                                }
+                            } else if elapsed_secs > 2.0 {
+                                pace_started = Instant::now();
+                                paced_bytes = 0;
+                            }
+                        }
                     }
                     Err(_) => {
                         let last = act_r2c.load(Ordering::Relaxed);
@@ -736,7 +867,7 @@ impl MultiWanProxy {
                             .tx_bytes
                             .fetch_add((buf.len() - header_end) as u64, Ordering::Relaxed);
                     }
-                    self.relay(client, remote, counters).await;
+                    self.relay(client, remote, counters, &host).await;
                 }
                 Err(err) => {
                     Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
@@ -820,18 +951,17 @@ impl MultiWanProxy {
                     Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
                     return Err(LoomError::Io(err));
                 }
-                if buf.len() > header_end {
-                    if let Err(err) = remote.write_all(&buf[header_end..]).await {
-                        Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string())
-                            .await;
-                        return Err(LoomError::Io(err));
-                    }
+                if buf.len() > header_end
+                    && let Err(err) = remote.write_all(&buf[header_end..]).await
+                {
+                    Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
+                    return Err(LoomError::Io(err));
                 }
                 counters.tx_bytes.fetch_add(
                     (rebuilt.len() + buf.len().saturating_sub(header_end)) as u64,
                     Ordering::Relaxed,
                 );
-                self.relay(client, remote, counters).await;
+                self.relay(client, remote, counters, &host).await;
             }
             Err(err) => {
                 Self::send_http_error(&mut client, "502 Bad Gateway", &err.to_string()).await;
@@ -946,7 +1076,7 @@ impl MultiWanProxy {
                 client
                     .write_all(&[0x05, 0x00, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                     .await?;
-                self.relay(client, remote, counters).await;
+                self.relay(client, remote, counters, &host).await;
             }
             Err(_) => {
                 let _ = client

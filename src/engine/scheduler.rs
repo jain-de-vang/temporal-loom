@@ -753,10 +753,10 @@ impl ChunkScheduler {
             c.state = ChunkState::Pending;
             None
         };
-        if let Some(fatal) = exceed_err {
-            if st.fatal_error.is_none() {
-                st.fatal_error = Some(fatal);
-            }
+        if let Some(fatal) = exceed_err
+            && st.fatal_error.is_none()
+        {
+            st.fatal_error = Some(fatal);
         }
 
         self.notify.notify_waiters();

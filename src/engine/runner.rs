@@ -394,7 +394,7 @@ pub async fn run_download_with_adapters(
             let mask = prog_sched.active_mask();
             let instant_bps = prog_speed.sample_tick_with_active(&mask);
             ticks += 1;
-            if ticks % 3 == 0 {
+            if ticks.is_multiple_of(3) {
                 prog_sink.on_event(EngineEvent::Progress {
                     downloaded_bytes: (prog_speed.total_bytes() + resumed_bytes).min(total_size),
                     total_bytes: total_size,

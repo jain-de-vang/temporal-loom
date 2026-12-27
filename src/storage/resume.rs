@@ -117,13 +117,11 @@ impl ResumeManifest {
         if let Some(arr) = find_bracket(&text, "completed_ranges") {
             for item in arr.split(',') {
                 let cleaned = item.trim().trim_matches('"');
-                if let Some((s, e)) = cleaned.split_once('-') {
-                    if let (Ok(start), Ok(end)) = (s.trim().parse::<u64>(), e.trim().parse::<u64>())
-                    {
-                        if start <= end {
-                            completed_ranges.push((start, end));
-                        }
-                    }
+                if let Some((s, e)) = cleaned.split_once('-')
+                    && let (Ok(start), Ok(end)) = (s.trim().parse::<u64>(), e.trim().parse::<u64>())
+                    && start <= end
+                {
+                    completed_ranges.push((start, end));
                 }
             }
         }
